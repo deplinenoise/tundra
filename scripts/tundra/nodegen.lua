@@ -25,6 +25,13 @@ local function validate_boolean(name, value)
   syntax_error("%s: expected boolean value, got %q", name, type(value))
 end
 
+local function validate_number(name, value)
+  if type(value) == "number" then
+    return value
+  end
+  syntax_error("%s: expected number value, got %q", name, type(value))
+end
+
 local function validate_string(name, value)
   if type(value) == "string" then
     return value
@@ -66,6 +73,7 @@ local validators = {
   ["filter_table"] = validate_table,
   ["source_list"] = validate_table,
   ["boolean"] = validate_boolean,
+  ["number"] = validate_number,
   ["config"] = validate_config,
 }
 
@@ -336,6 +344,7 @@ local decl_transformers = {
   ["table"] = x_identity,
   ["config"] = x_identity,
   ["boolean"] = x_identity,
+  ["number"] = x_identity,
   ["pass"] = x_pass,
   ["source_list"] = x_source_list,
   ["filter_table"] = x_filter_table,
