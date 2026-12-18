@@ -10,6 +10,7 @@ use File::Path qw(make_path remove_tree);
 use File::Spec::Functions qw(splitpath catdir catpath);
 use File::stat;
 use Digest::MD5 qw(md5_hex);
+use Time::HiRes ();
 
 BEGIN {
     use Exporter ();
@@ -144,10 +145,26 @@ sub update_file($$) {
   make_path(sandbox_dir_of($fn));
 
   my $targfn = sandbox_path($fn);
-  open O, '>', $targfn;
-  binmode O;
-  print O $data;
-  close O;
+  my $old_mtime = -e $targfn ? (Time::HiRes::stat($targfn))[9] : undef;
+
+  open(my $out, '>', $targfn) or fail "can't write $targfn: $!";
+  binmode $out;
+  print $out $data;
+  close($out) or fail "can't write $targfn: $!";
+
+  # Tundra sees that a file changed by its timestamp, but file timestamps only
+  # advance once per kernel tick (several milliseconds on Linux), so a rewrite
+  # soon after the build last read the file can keep its old timestamp. Give
+  # it a later one. The larger steps are for filesystems that store whole
+  # seconds (HFS+) or even seconds (FAT).
+  if (defined $old_mtime && (Time::HiRes::stat($targfn))[9] == $old_mtime) {
+    foreach my $step (0.01, 1, 2) {
+      my $t = $old_mtime + $step;
+      Time::HiRes::utime($t, $t, $targfn) or fail "can't set the timestamp of $targfn: $!";
+      return if (Time::HiRes::stat($targfn))[9] != $old_mtime;
+    }
+    fail "can't change the timestamp of $targfn";
+  }
 }
 
 sub bump_timestamp($) {
