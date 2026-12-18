@@ -74,10 +74,27 @@ function settings_error(cfg, tab, key, msg, ...)
   error(err, 0)
 end
 
+-- Shortcut keys a Config (or a settings table it inherits) can use instead
+-- of Env, as units do: Defines = { ... } appends to CPPDEFS, and so on.
+-- These match the units' DeclToEnvMappings in tundra.syntax.native and
+-- tundra.syntax.dotnet.
+config_env_shortcuts = {
+  Libs = "LIBS",
+  Defines = "CPPDEFS",
+  Includes = "CPPPATH",
+  Frameworks = "FRAMEWORKS",
+  LibPaths = "LIBPATH",
+  References = "CSLIBS",
+  RefPaths = "CSLIBPATH",
+}
+
 local config_keys = util.make_lookup_table {
   "Name", "Tools", "Env", "ReplaceEnv", "SupportedHosts", "DefaultOnHost",
   "Virtual", "SubConfigs", "DefaultSubConfig", "Inherit",
 }
+for key, _ in pairs(config_env_shortcuts) do
+  config_keys[key] = true
+end
 
 local function make_config(args, site)
   if type(args) ~= "table" then
