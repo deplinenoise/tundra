@@ -1,6 +1,8 @@
 #include "BinaryWriter.hpp"
 
+#include <cerrno>
 #include <cstdio>
+#include <cstring>
 
 namespace t2
 {
@@ -156,21 +158,59 @@ bool BinaryWriterFlush(BinaryWriter* self, const char* out_fn)
 
   FILE* f = fopen(out_fn, "wb");
   if (!f)
+  {
+    Log(kWarning, "couldn't create %s: %s", out_fn, strerror(errno));
     return false;
-  
+  }
+
   bool success = true;
 
   const size_t seg_count = self->m_Segments.m_Size;
   BinarySegment** segs = self->m_Segments.m_Storage;
 
-  // Align all segments to 16 bytes
+  uint64_t data_size = 0;
+
   for (size_t i = 0; success && i < seg_count; ++i)
   {
     success = BinarySegmentWrite(segs[i], f);
+    data_size += BinarySegmentSize(segs[i]);
   }
 
-  fclose(f);
+  if (success)
+  {
+    BinaryFileTrailer trailer;
+    trailer.m_MagicNumber = BinaryFileTrailer::MagicNumber;
+    trailer.m_Reserved    = 0;
+    trailer.m_FileSize    = data_size + sizeof(BinaryFileTrailer);
+    success = 1 == fwrite(&trailer, sizeof trailer, 1, f);
+  }
+
+  // Buffered data is only written out here, so errors such as a full disk
+  // may only be reported by fflush() or fclose().
+  if (0 != fflush(f) || ferror(f))
+    success = false;
+
+  if (0 != fclose(f))
+    success = false;
+
+  if (!success)
+  {
+    Log(kWarning, "failed to write %s: %s", out_fn, strerror(errno));
+    remove(out_fn);
+  }
+
   return success;
+}
+
+bool BinaryFileIsComplete(const void* data, size_t size)
+{
+  if (size < sizeof(BinaryFileTrailer))
+    return false;
+
+  BinaryFileTrailer trailer;
+  memcpy(&trailer, static_cast<const char*>(data) + size - sizeof trailer, sizeof trailer);
+
+  return BinaryFileTrailer::MagicNumber == trailer.m_MagicNumber && size == trailer.m_FileSize;
 }
 
 BinarySegment* BinaryWriterAddSegment(BinaryWriter* self)

@@ -29,7 +29,15 @@ void DigestCacheOpen(DigestCache* self, const char* filename)
   if (MmapFileValid(&self->m_StateFile))
   {
     const DigestCacheState* state = (const DigestCacheState*) self->m_StateFile.m_Address;
-    if (DigestCacheState::MagicNumber == state->m_MagicNumber)
+
+    // Reject files that were cut short (see LoadFrozenData).
+    const bool complete = BinaryFileIsComplete(self->m_StateFile.m_Address, self->m_StateFile.m_Size);
+    if (!complete)
+      Log(kWarning, "%s: file is incomplete; ignoring it", filename);
+
+    if (complete &&
+        self->m_StateFile.m_Size >= sizeof(DigestCacheState) &&
+        DigestCacheState::MagicNumber == state->m_MagicNumber)
     {
       const uint64_t time_now = time(nullptr);
 

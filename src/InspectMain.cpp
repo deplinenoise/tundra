@@ -4,6 +4,7 @@
 #include "ScanData.hpp"
 #include "DigestCache.hpp"
 #include "MemoryMappedFile.hpp"
+#include "BinaryWriter.hpp"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -266,7 +267,11 @@ int main(int argc, char* argv[])
   MmapFileInit(&f);
   MmapFileMap(&f, fn);
 
-  if (MmapFileValid(&f))
+  if (MmapFileValid(&f) && !BinaryFileIsComplete(f.m_Address, f.m_Size))
+  {
+    fprintf(stderr, "%s: file is incomplete (cut short or damaged)\n", fn);
+  }
+  else if (MmapFileValid(&f))
   {
     const char* suffix = strrchr(fn, '.');
 

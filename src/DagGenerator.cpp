@@ -12,6 +12,7 @@
 #include "FileSign.hpp"
 
 #include <stdlib.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdarg.h>
 #include <algorithm>
@@ -917,7 +918,28 @@ static bool CreateDagFromJsonData(char* json_memory, const char* dag_fn)
 
       result = CompileDag(obj, &writer, &heap, &scratch);
 
-      result = result && BinaryWriterFlush(&writer, dag_fn);
+      if (result)
+      {
+        // Write to a temporary file and rename it into place, so an
+        // interrupted write never leaves a partial DAG behind.
+        char tmp_fn[kMaxPathLength];
+        snprintf(tmp_fn, sizeof tmp_fn, "%s.tmp", dag_fn);
+        tmp_fn[sizeof(tmp_fn) - 1] = '\0';
+
+        // BinaryWriterFlush() reports and removes a file it couldn't write.
+        result = BinaryWriterFlush(&writer, tmp_fn);
+
+        if (result && !RenameFile(tmp_fn, dag_fn))
+        {
+#if defined(TUNDRA_UNIX)
+          Log(kError, "couldn't rename %s to %s: %s", tmp_fn, dag_fn, strerror(errno));
+#else
+          Log(kError, "couldn't rename %s to %s", tmp_fn, dag_fn);
+#endif
+          remove(tmp_fn);
+          result = false;
+        }
+      }
 
       BinaryWriterDestroy(&writer);
     }

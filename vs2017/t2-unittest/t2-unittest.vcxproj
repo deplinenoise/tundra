@@ -86,6 +86,7 @@
   <ItemGroup>
     <ClCompile Include="..\..\unittest\TestHarness.cpp" />
     <ClCompile Include="..\..\unittest\Test_BitFuncs.cpp" />
+    <ClCompile Include="..\..\unittest\Test_BinaryWriter.cpp" />
     <ClCompile Include="..\..\unittest\Test_Buffer.cpp" />
     <ClCompile Include="..\..\unittest\Test_Djb2.cpp" />
     <ClCompile Include="..\..\unittest\Test_Hash.cpp" />
