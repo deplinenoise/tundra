@@ -286,32 +286,52 @@ static int InheritedDescriptorLimit()
 }
 #endif
 
+static int DefaultPoll(struct pollfd* fds, int count, int timeout_ms)
+{
+	return poll(fds, count, timeout_ms);
+}
+
+ExecPollFunction g_ExecPoll = DefaultPoll;
+
 void ExecInit(int thread_count)
 {
 	TerminalIoInit();
 }
 
-static int
+enum ReadStatus
+{
+	kReadData,    // Read some output.
+	kReadAgain,   // Nothing to read right now.
+	kReadClosed   // The pipe is closed (or broken); nothing more will come.
+};
+
+static ReadStatus
 EmitData(int job_id, int is_stderr, int sort_key, int fd)
 {
 	char text[8192];
 	ssize_t count;
 
-	count = read(fd, text, sizeof(text)-1);
-
-	if (count <= 0)
+	do
 	{
-		if (EAGAIN == errno)
-			return 0;
-		else
-			return -1;
+		count = read(fd, text, sizeof(text)-1);
+	} while (count < 0 && EINTR == errno);
+
+	if (count > 0)
+	{
+		text[count] = '\0';
+		TerminalIoEmit(job_id, is_stderr, sort_key, text, count);
+		return kReadData;
 	}
 
-	text[count] = '\0';
+	/* End of file. read() doesn't set errno in this case, so it must not be
+	 * looked at: it may still hold EAGAIN from an earlier call. */
+	if (0 == count)
+		return kReadClosed;
 
-	TerminalIoEmit(job_id, is_stderr, sort_key, text, count);
+	if (EAGAIN == errno || EWOULDBLOCK == errno)
+		return kReadAgain;
 
-	return 0;
+	return kReadClosed;
 }
 
 ExecResult
@@ -414,6 +434,8 @@ ExecuteProcess(
 		int rfd_count = 2;
 		int rfds[2];
 		bool rfd_open[2] = { true, true };
+		bool wait_failed = false;
+		bool closed_pipes = false;
 
 		rfds[0] = stdout_pipe[pipe_read];
 		rfds[1] = stderr_pipe[pipe_read];
@@ -456,22 +478,42 @@ ExecuteProcess(
 					}
 				}
 
-				int count = poll(pfds, pfd_count, 500);
+				int count = g_ExecPoll(pfds, pfd_count, 500);
 
-				if (-1 == count) // happens in gdb due to syscall interruption
-					continue;
-
-				for (int k = 0; k < pfd_count; ++k)
+				if (-1 == count)
 				{
-					/* POLLHUP/POLLERR: the pipe was closed or failed; read() reports which. */
-					if (pfds[k].revents & (POLLIN | POLLHUP | POLLERR))
+					if (EINTR != errno)
 					{
-						int i = pfd_index[k];
-						if (0 != EmitData(job_id, /*is_stderr:*/ 1 == i, sort_key++, rfds[i]))
+						/* Can't read output any more; just wait for the process to exit.
+						 * Close the pipes first: if they stayed open, a command that is
+						 * still writing would fill them and block forever, and so would
+						 * the waitpid() below. Closed, its writes fail with EPIPE. */
+						perror("poll failed");
+						closed_pipes = true;
+						for (int i = 0; i < 2; ++i)
 						{
-							/* Done with this FD. */
+							close(rfds[i]);
+							rfds[i] = -1;
 							rfd_open[i] = false;
-							--rfd_count;
+						}
+						rfd_count = 0;
+					}
+				}
+				else
+				{
+					for (int k = 0; k < pfd_count; ++k)
+					{
+						/* POLLHUP/POLLERR/POLLNVAL: the pipe was closed or failed; read()
+						 * reports which, and treats an invalid descriptor as closed. */
+						if (pfds[k].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))
+						{
+							int i = pfd_index[k];
+							if (kReadClosed == EmitData(job_id, /*is_stderr:*/ 1 == i, sort_key++, rfds[i]))
+							{
+								/* Done with this FD. */
+								rfd_open[i] = false;
+								--rfd_count;
+							}
 						}
 					}
 				}
@@ -485,27 +527,57 @@ ExecuteProcess(
 				/* child still running */
 				continue;
 			}
+			else if (-1 == p && EINTR == errno)
+			{
+				continue;
+			}
 			else if (p != child)
 			{
-				return_code = 1;
 				perror("waitpid failed");
+				wait_failed = true;
 				break;
 			}
 			else
 			{
-				/* fall out of the loop here - process has exited. */
-				/* FIXME - is there a race between getting the last data out of
-				 * the pipes vs quitting here? Probably there is. But it seems
-				 * to work well in practice. If I put a blocking waitpid()
-				 * after the loop I got deadlocks on Mac OS X in select. */
+				/* process has exited */
 				break;
 			}
 		}
 
-		close(stdout_pipe[pipe_read]);
-		close(stderr_pipe[pipe_read]);
+		/* The process has exited, but output it wrote just before exiting can
+		 * still be in the pipes. Read what is there now. Don't wait for the pipes
+		 * to close: a background process the command started may keep them open.
+		 * (The read limit only guards against such a process writing endlessly;
+		 * a full 64KB pipe needs 8 reads.) */
+		for (int i = 0; i < 2; ++i)
+		{
+			for (int reads = 0; rfd_open[i] && reads < 64; ++reads)
+			{
+				if (kReadData != EmitData(job_id, /*is_stderr:*/ 1 == i, sort_key++, rfds[i]))
+					break;
+			}
+		}
 
-		if (WIFSIGNALED(return_code))
+		for (int i = 0; i < 2; ++i)
+		{
+			if (-1 != rfds[i])
+				close(rfds[i]);
+		}
+
+		if (wait_failed)
+		{
+			/* The exit status is unknown; report a failure, not a signal. */
+			result.m_ReturnCode   = 1;
+			TerminalIoPrintf(job_id, INT_MAX, "couldn't get exit status of child process: %s\n", cmd_line);
+		}
+		else if (WIFSIGNALED(return_code) && closed_pipes && SIGPIPE == WTERMSIG(return_code))
+		{
+			/* The pipes were closed above, so this SIGPIPE is tundra's doing: a
+			 * failure of the command, not a signal that should stop the build. */
+			result.m_ReturnCode   = 1;
+			TerminalIoPrintf(job_id, INT_MAX, "child process failed: its output could not be read: %s\n", cmd_line);
+		}
+		else if (WIFSIGNALED(return_code))
     {
 			result.m_ReturnCode   = 1;
 			result.m_WasSignalled = true;
