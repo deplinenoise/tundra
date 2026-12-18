@@ -51,12 +51,22 @@ void MmapFileMap(MemoryMappedFile* self, const char *fn)
   if (0 != fstat(fd, &stbuf))
     goto error;
 
-  self->m_Address    = mmap(NULL, stbuf.st_size, PROT_READ, MAP_FILE|MAP_PRIVATE, fd, 0);
-  self->m_Size       = stbuf.st_size;
-  self->m_SysData[0] = fd;
+  // mmap() rejects zero-length mappings; treat an empty file as unmappable.
+  if (stbuf.st_size <= 0)
+    goto error;
 
-  if (self->m_Address)
+  {
+    void* address = mmap(NULL, stbuf.st_size, PROT_READ, MAP_FILE|MAP_PRIVATE, fd, 0);
+
+    // mmap() signals failure with MAP_FAILED, not NULL.
+    if (MAP_FAILED == address || nullptr == address)
+      goto error;
+
+    self->m_Address    = address;
+    self->m_Size       = stbuf.st_size;
+    self->m_SysData[0] = fd;
     return;
+  }
 
 error:
   if (-1 != fd)

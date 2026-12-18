@@ -29,7 +29,8 @@ void DigestCacheOpen(DigestCache* self, const char* filename)
   if (MmapFileValid(&self->m_StateFile))
   {
     const DigestCacheState* state = (const DigestCacheState*) self->m_StateFile.m_Address;
-    if (DigestCacheState::MagicNumber == state->m_MagicNumber)
+    if (self->m_StateFile.m_Size >= sizeof(DigestCacheState) &&
+        DigestCacheState::MagicNumber == state->m_MagicNumber)
     {
       const uint64_t time_now = time(nullptr);
 
