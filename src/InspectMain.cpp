@@ -164,7 +164,7 @@ static void DumpDag(const DagData* data)
   for (const DagFileSignature& sig : data->m_FileSignatures)
   {
     printf("file            : %s\n", sig.m_Path.Get());
-    printf("timestamp       : %u\n", (unsigned int) sig.m_Timestamp);
+    printf("timestamp       : %llu\n", (unsigned long long) sig.m_Timestamp);
   }
   printf("\nglob signatures:\n");
   for (const DagGlobSignature& sig : data->m_GlobSignatures)
@@ -252,7 +252,7 @@ static void DumpDigestCache(const DigestCacheState* data)
     DigestToString(digest_str, r.m_ContentDigest);
     printf("  digest SHA1  : %s\n", digest_str);
     printf("  access time  : %s\n", FmtTime(r.m_AccessTime));
-    printf("  timestamp    : %s\n", FmtTime(r.m_Timestamp));
+    printf("  timestamp    : %s\n", FmtTime(r.m_Timestamp / 1000000000ull));
     printf("\n");
   }
 }

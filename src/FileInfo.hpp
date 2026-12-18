@@ -19,7 +19,7 @@ struct FileInfo
 
   uint32_t      m_Flags;
   uint64_t      m_Size;
-  uint64_t      m_Timestamp;
+  uint64_t      m_Timestamp;   // Modification time, nanoseconds since the Unix epoch
 
   bool Exists()      const { return 0 != (kFlagExists & m_Flags); }
   bool IsFile()      const { return 0 != (kFlagFile & m_Flags); }

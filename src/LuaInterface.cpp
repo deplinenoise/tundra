@@ -303,7 +303,8 @@ static int LuaStatFile(lua_State* L)
   lua_newtable(L);
   lua_pushinteger(L, (lua_Integer) info.m_Size);
   lua_setfield(L, -2, "size");
-  lua_pushinteger(L, (lua_Integer) info.m_Timestamp);
+  // Exposed to Lua in whole seconds, as before.
+  lua_pushinteger(L, (lua_Integer) (info.m_Timestamp / 1000000000ull));
   lua_setfield(L, -2, "timestamp");
   lua_pushboolean(L, info.IsDirectory());
   lua_setfield(L, -2, "isdirectory");
