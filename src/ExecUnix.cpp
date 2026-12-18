@@ -17,12 +17,17 @@
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/wait.h>
+#include <sys/resource.h>
 #include <stdio.h>
 #include <signal.h>
 #include <unistd.h>
 #include <stdlib.h>
 #include <libgen.h>
 #include <errno.h>
+#include <spawn.h>
+#if defined(TUNDRA_LINUX)
+#include <sys/syscall.h>
+#endif
 
 #include <algorithm>
 
@@ -127,6 +132,159 @@ static void SetFdNonBlocking(int fd)
 		CroakErrno("couldn't unblock fd %d", fd);
 }
 
+// On macOS commands are started with posix_spawn() rather than fork() and
+// exec, because macOS has no call that closes every descriptor from 3 up
+// (see CloseInheritedDescriptors()), but posix_spawn() can do it with
+// POSIX_SPAWN_CLOEXEC_DEFAULT. Define T2_USE_POSIX_SPAWN to use this path
+// elsewhere; there it needs posix_spawn_file_actions_addclosefrom_np()
+// (glibc 2.34, FreeBSD 13.1).
+#if defined(TUNDRA_APPLE) && !defined(T2_USE_POSIX_SPAWN)
+#define T2_USE_POSIX_SPAWN 1
+#endif
+
+#if defined(T2_USE_POSIX_SPAWN)
+// Starts "/bin/sh -c cmd_line" with stdout and stderr going to the given pipe
+// ends, stdin inherited, every other descriptor closed, and no signals
+// blocked. Returns the child's pid, or -1 with errno set.
+static pid_t SpawnChild(const char* cmd_line, char** envp, int stdout_fd, int stderr_fd)
+{
+	const char *args[] = { "/bin/sh", "-c", cmd_line, NULL };
+
+	posix_spawn_file_actions_t actions;
+	posix_spawnattr_t attr;
+	posix_spawn_file_actions_init(&actions);
+	posix_spawnattr_init(&attr);
+
+	int rc = 0;
+
+	if (0 == rc) rc = posix_spawn_file_actions_adddup2(&actions, stdout_fd, STDOUT_FILENO);
+	if (0 == rc) rc = posix_spawn_file_actions_adddup2(&actions, stderr_fd, STDERR_FILENO);
+
+	short flags = POSIX_SPAWN_SETSIGMASK;
+#if defined(POSIX_SPAWN_CLOEXEC_DEFAULT)
+	/* Close every descriptor the file actions don't mention - so stdin must be
+	 * mentioned to be kept. Only if it is open, though: tundra may have been
+	 * started with stdin closed, and an action on a closed descriptor would
+	 * make every spawn fail. */
+	flags |= POSIX_SPAWN_CLOEXEC_DEFAULT;
+	if (0 == rc && -1 != fcntl(STDIN_FILENO, F_GETFD))
+		rc = posix_spawn_file_actions_addinherit_np(&actions, STDIN_FILENO);
+#else
+	if (0 == rc) rc = posix_spawn_file_actions_addclosefrom_np(&actions, 3);
+#endif
+
+	sigset_t no_signals;
+	sigemptyset(&no_signals);
+	if (0 == rc) rc = posix_spawnattr_setsigmask(&attr, &no_signals);
+	if (0 == rc) rc = posix_spawnattr_setflags(&attr, flags);
+
+	pid_t pid = -1;
+	if (0 == rc) rc = posix_spawn(&pid, "/bin/sh", &actions, &attr, (char* const*) args, envp);
+
+	posix_spawnattr_destroy(&attr);
+	posix_spawn_file_actions_destroy(&actions);
+
+	if (0 != rc)
+	{
+		errno = rc;
+		return -1;
+	}
+	return pid;
+}
+#else
+// Closes every descriptor from 3 up, so that a command inherits only stdin,
+// stdout and stderr - not the pipes of other commands started at the same
+// time (which long-lived processes a command starts, such as compiler servers,
+// would otherwise hold open), nor files tundra has open (the mapped state
+// files, and files being read or written on other threads).
+//
+// Called in the child between fork() and exec, so it may only make
+// async-signal-safe calls. fd_limit, the number of descriptors to close one by
+// one where there is no better way, comes from the parent.
+#if defined(TUNDRA_LINUX)
+// Closes the descriptors from 3 up that /proc/self/fd lists, reading it with
+// the getdents64 system call (opendir() and readdir() may allocate, which
+// isn't allowed here). Returns false if /proc/self/fd can't be read.
+static bool CloseDescriptorsListedInProc()
+{
+	int dir = open("/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	if (-1 == dir)
+		return false;
+
+	/* Entries are struct linux_dirent64: d_ino (8 bytes), d_off (8),
+	 * d_reclen (2), d_type (1), then the NUL-terminated name. */
+	alignas(8) char buf[4096];
+	for (;;)
+	{
+		long count = syscall(SYS_getdents64, dir, buf, sizeof buf);
+		if (count <= 0)
+			break;
+
+		for (long offset = 0; offset < count; )
+		{
+			unsigned short reclen;
+			memcpy(&reclen, buf + offset + 16, sizeof reclen);
+			const char* name = buf + offset + 19;
+
+			int fd = 0;
+			bool is_number = '\0' != name[0];
+			for (const char* c = name; *c; ++c)
+			{
+				if (*c < '0' || *c > '9')
+				{
+					is_number = false;
+					break;
+				}
+				fd = fd * 10 + (*c - '0');
+			}
+
+			/* Closing descriptors while reading the listing is fine: it is
+			 * read in descriptor order, from where the last read left off. */
+			if (is_number && fd >= 3 && fd != dir)
+				close(fd);
+
+			offset += reclen;
+		}
+	}
+
+	close(dir);
+	return true;
+}
+#endif
+
+static void CloseInheritedDescriptors(int fd_limit)
+{
+#if defined(TUNDRA_LINUX)
+#if defined(SYS_close_range)
+	if (0 == syscall(SYS_close_range, 3u, ~0u, 0u))
+		return;
+#endif
+	/* close_range() is missing before Linux 5.9 (ENOSYS), and may be blocked
+	 * by a seccomp filter: close what /proc/self/fd lists instead. */
+	if (CloseDescriptorsListedInProc())
+		return;
+#elif defined(TUNDRA_FREEBSD) || defined(__NetBSD__) || defined(__OpenBSD__)
+	closefrom(3);
+	return;
+#endif
+	/* Last resort (e.g. no /proc): close them one by one. */
+	for (int fd = 3; fd < fd_limit; ++fd)
+		close(fd);
+}
+
+// How many descriptors CloseInheritedDescriptors() closes one by one: the
+// open file limit, capped so that a huge limit doesn't make every command
+// start slowly. (Only used as a last resort, e.g. on Linux without /proc.)
+static int InheritedDescriptorLimit()
+{
+	const int kMaxLimit = 65536;
+	struct rlimit lim;
+	if (0 == getrlimit(RLIMIT_NOFILE, &lim) && lim.rlim_cur != RLIM_INFINITY && lim.rlim_cur < rlim_t(kMaxLimit))
+		return int(lim.rlim_cur);
+	return kMaxLimit;
+}
+#endif
+
 void ExecInit(int thread_count)
 {
 	TerminalIoInit();
@@ -192,6 +350,11 @@ ExecuteProcess(
 
 	char** child_env = BuildChildEnvironment(env_count, env_vars);
 
+#if defined(T2_USE_POSIX_SPAWN)
+	child = SpawnChild(cmd_line, child_env, stdout_pipe[pipe_write], stderr_pipe[pipe_write]);
+#else
+	const int fd_limit = InheritedDescriptorLimit();
+
 	child = fork();
 
 	if (0 == child)
@@ -215,6 +378,8 @@ ExecuteProcess(
 		close(stdout_pipe[pipe_write]);
 		close(stderr_pipe[pipe_write]);
 
+		CloseInheritedDescriptors(fd_limit);
+
 		sigset_t sigs;
 		sigfillset(&sigs);
 		sigprocmask(SIG_UNBLOCK, &sigs, 0);
@@ -226,13 +391,14 @@ ExecuteProcess(
 		 * parent, printing their contents a second time. */
 		_exit(127);
 	}
+#endif
 
-	/* The child has its own copy now. */
+	/* The child has its own copy now (or, with posix_spawn(), is done with it). */
 	free(child_env);
 
 	if (-1 == child)
 	{
-		perror("fork failed");
+		perror("couldn't start child process");
 		close(stdout_pipe[pipe_read]);
 		close(stderr_pipe[pipe_read]);
 		close(stdout_pipe[pipe_write]);
