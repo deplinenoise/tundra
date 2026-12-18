@@ -15,6 +15,9 @@
     </Filter>
   </ItemGroup>
   <ItemGroup>
+    <ClCompile Include="..\..\unittest\Test_BinaryWriter.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="..\..\unittest\Test_Buffer.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>

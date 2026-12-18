@@ -82,7 +82,29 @@ void BinaryWriterDestroy(BinaryWriter* w);
 
 BinarySegment* BinaryWriterAddSegment(BinaryWriter* w);
 
+// Writes all segments to out_fn, followed by a BinaryFileTrailer. Returns
+// false (and removes out_fn) if any part of the write fails. Callers should
+// write to a temporary file and rename it into place on success.
 bool BinaryWriterFlush(BinaryWriter* w, const char* out_fn);
+
+// Every file written by BinaryWriterFlush() ends with this trailer. A reader
+// uses it to tell a complete file from one that is cut short or has extra
+// data, as a full disk or an interrupted write can leave; such a file would
+// otherwise look valid, since its header comes first. Files aren't synced to
+// disk, so after a power loss a file can also be the right size with some of
+// its contents missing (zeroed); the trailer doesn't detect that.
+struct BinaryFileTrailer
+{
+  enum { MagicNumber = 0x74326e64 }; // 't2nd'
+
+  uint32_t m_MagicNumber;
+  uint32_t m_Reserved;
+  uint64_t m_FileSize;     // Size of the whole file, trailer included.
+};
+
+// True if the size bytes at data are a complete file written by
+// BinaryWriterFlush().
+bool BinaryFileIsComplete(const void* data, size_t size);
 
 }
 

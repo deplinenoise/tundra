@@ -105,6 +105,15 @@ static bool LoadFrozenData(const char* fn, MemoryMappedFile* result, const Froze
       goto error;
     }
 
+    // Reject files that were cut short (e.g. an interrupted write or a full
+    // disk) - their header can look valid while the data it points to is
+    // missing. See BinaryFileTrailer.
+    if (!BinaryFileIsComplete(mapping.m_Address, mapping.m_Size))
+    {
+      Log(kWarning, "%s: file is incomplete; ignoring it", fn);
+      goto error;
+    }
+
     // Check magic number
     if (data->m_MagicNumber != FrozenType::MagicNumber)
     {
