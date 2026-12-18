@@ -128,6 +128,14 @@ void MmapFileMap(MemoryMappedFile* self, const char *fn)
     return;
   }
 
+  // A 32-bit process can't map a file bigger than its address space.
+  if (file_size > uint64_t(SIZE_MAX))
+  {
+    Log(kWarning, "%s: file too big to map", fn);
+    CloseHandle(file);
+    return;
+  }
+
   HANDLE mapping = CreateFileMapping(file, NULL, PAGE_READONLY, DWORD(file_size >> 32), DWORD(file_size), NULL);
   if (nullptr == mapping)
   {
@@ -136,7 +144,9 @@ void MmapFileMap(MemoryMappedFile* self, const char *fn)
     return;
   }
 
-  void* address = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, DWORD(file_size));
+  // A size of 0 maps the whole file. (Passing the size would truncate it to
+  // 32 bits, mapping only part of a file over 4GB while m_Size claims all of it.)
+  void* address = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0);
 
   if (nullptr == address)
   {
