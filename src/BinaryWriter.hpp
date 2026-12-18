@@ -93,6 +93,11 @@ bool BinaryWriterFlush(BinaryWriter* w, const char* out_fn);
 // otherwise look valid, since its header comes first. Files aren't synced to
 // disk, so after a power loss a file can also be the right size with some of
 // its contents missing (zeroed); the trailer doesn't detect that.
+//
+// Readers check a file's own magic number before the trailer, so that files
+// from other versions (such as ones written before the trailer was added,
+// which is why the magic numbers were bumped then) are dropped without a
+// warning.
 struct BinaryFileTrailer
 {
   enum { MagicNumber = 0x74326e64 }; // 't2nd'
