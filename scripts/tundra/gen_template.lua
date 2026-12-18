@@ -79,7 +79,7 @@ Build {
   },
   Configs = {
     Config {
-      Name = "win64-mscv",
+      Name = "win64-msvc",
       SupportedHosts = { "windows" },
       DefaultOnHost = "windows",
       Tools = { "msvc" },
