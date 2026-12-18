@@ -24,8 +24,98 @@
 #include <libgen.h>
 #include <errno.h>
 
+#include <algorithm>
+
+extern char** environ;
+
 namespace t2
 {
+
+// Compares a variable name with the name part of an environment entry
+// ("NAME=value"), ordering them as strcmp() would order the two names.
+static int CompareNameToEntry(const char* name, const char* entry)
+{
+	for (;; ++name, ++entry)
+	{
+		const bool name_end  = '\0' == *name;
+		const bool entry_end = '\0' == *entry || '=' == *entry;
+		if (name_end || entry_end)
+			return name_end == entry_end ? 0 : (name_end ? -1 : 1);
+		if (*name != *entry)
+			return (unsigned char) *name < (unsigned char) *entry ? -1 : 1;
+	}
+}
+
+// True if environment entry "NAME=value" sets one of the names, which are sorted.
+static bool IsReplacedVariable(const char* entry, const char* const* sorted_names, int count)
+{
+	int lo = 0, hi = count;
+	while (lo < hi)
+	{
+		int mid = lo + (hi - lo) / 2;
+		int c   = CompareNameToEntry(sorted_names[mid], entry);
+		if (0 == c)
+			return true;
+		if (c < 0)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	return false;
+}
+
+// Builds the environment for a child process: this process's environment,
+// with env_vars added or replaced. It is built before fork(), because the
+// child of a multithreaded process may only call async-signal-safe functions
+// until it execs - setenv() allocates, and would deadlock if another thread
+// held the allocator's lock when fork() was called.
+//
+// Returns a single malloc()ed block, for the caller to free(): the
+// NULL-terminated array of entries, followed by the "NAME=value" strings for
+// env_vars. Inherited entries point into this process's environment.
+static char** BuildChildEnvironment(int env_count, const EnvVariable* env_vars)
+{
+	// Sort the names of env_vars, so that checking whether an inherited entry
+	// is replaced is a binary search rather than a pass over all of them.
+	const char** sorted_names = (const char**) alloca(env_count * sizeof(const char*));
+	for (int i = 0; i < env_count; ++i)
+		sorted_names[i] = env_vars[i].m_Name;
+	std::sort(sorted_names, sorted_names + env_count, [](const char* l, const char* r) { return strcmp(l, r) < 0; });
+
+	size_t entry_count  = env_count;
+	size_t string_bytes = 0;
+
+	for (char** e = environ; e && *e; ++e)
+	{
+		if (!IsReplacedVariable(*e, sorted_names, env_count))
+			++entry_count;
+	}
+
+	for (int i = 0; i < env_count; ++i)
+		string_bytes += strlen(env_vars[i].m_Name) + 1 + strlen(env_vars[i].m_Value) + 1;
+
+	char** entries = (char**) malloc((entry_count + 1) * sizeof(char*) + string_bytes);
+	if (!entries)
+		Croak("couldn't allocate environment for child process");
+
+	char** out     = entries;
+	char*  strings = (char*) (entries + entry_count + 1);
+
+	for (char** e = environ; e && *e; ++e)
+	{
+		if (!IsReplacedVariable(*e, sorted_names, env_count))
+			*out++ = *e;
+	}
+
+	for (int i = 0; i < env_count; ++i)
+	{
+		*out++ = strings;
+		strings += sprintf(strings, "%s=%s", env_vars[i].m_Name, env_vars[i].m_Value) + 1;
+	}
+
+	*out = nullptr;
+	return entries;
+}
 
 static void SetFdNonBlocking(int fd)
 {
@@ -100,37 +190,47 @@ ExecuteProcess(
 		return result;
 	}
 
-	if (0 == (child = fork()))
+	char** child_env = BuildChildEnvironment(env_count, env_vars);
+
+	child = fork();
+
+	if (0 == child)
 	{
+		/* Only async-signal-safe calls from here on; see BuildChildEnvironment(). */
 		const char *args[] = { "/bin/sh", "-c", cmd_line, NULL };
 
 		close(stdout_pipe[pipe_read]);
 		close(stderr_pipe[pipe_read]);
 
-		if (-1 == dup2(stdout_pipe[pipe_write], STDOUT_FILENO))
-			perror("dup2 failed");
-		if (-1 == dup2(stderr_pipe[pipe_write], STDERR_FILENO))
-			perror("dup2 failed");
+		if (-1 == dup2(stdout_pipe[pipe_write], STDOUT_FILENO) ||
+		    -1 == dup2(stderr_pipe[pipe_write], STDERR_FILENO))
+		{
+			/* write() is async-signal-safe, unlike perror(). Without a message
+			 * this would look like the shell reporting "command not found". */
+			static const char kMessage[] = "tundra: couldn't redirect output of child process\n";
+			if (write(STDERR_FILENO, kMessage, sizeof(kMessage) - 1)) {}
+			_exit(127);
+		}
 
 		close(stdout_pipe[pipe_write]);
 		close(stderr_pipe[pipe_write]);
 
 		sigset_t sigs;
 		sigfillset(&sigs);
-		if (0 != sigprocmask(SIG_UNBLOCK, &sigs, 0))
-			perror("sigprocmask failed");
+		sigprocmask(SIG_UNBLOCK, &sigs, 0);
 
-		for (int i = 0; i < env_count; ++i)
-		{
-			setenv(env_vars[i].m_Name, env_vars[i].m_Value, /*overwrite:*/ 1);
-		}
+		execve("/bin/sh", (char **) args, child_env);
 
-		if (-1 == execv("/bin/sh", (char **) args))
-			exit(1);
-		/* we never get here */
-		abort();
+		/* exec failed. Use _exit() rather than exit(): exit() would run this
+		 * process's atexit handlers and flush stdio buffers copied from the
+		 * parent, printing their contents a second time. */
+		_exit(127);
 	}
-	else if (-1 == child)
+
+	/* The child has its own copy now. */
+	free(child_env);
+
+	if (-1 == child)
 	{
 		perror("fork failed");
 		close(stdout_pipe[pipe_read]);
