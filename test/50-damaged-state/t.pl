@@ -88,7 +88,7 @@ sub damage_and_rebuild($$) {
 		my $path = File::Spec->catfile($TundraTest::testdir, $state_file);
 		fail "the build didn't write $state_file" unless -e $path;
 
-		my $expected_message = &$damage($state_file, $path);
+		my ($expected_message, $unexpected_message) = &$damage($state_file, $path);
 
 		update_file('test.input', input_text("second"));
 		my $output = run_tundra_output();
@@ -97,6 +97,10 @@ sub damage_and_rebuild($$) {
 		if (defined $expected_message) {
 			fail "expected \"$expected_message\" in the output of the build:\n$output"
 				unless index($output, $expected_message) >= 0;
+		}
+		if (defined $unexpected_message) {
+			fail "didn't expect \"$unexpected_message\" in the output of the build:\n$output"
+				if index($output, $unexpected_message) >= 0;
 		}
 
 		# The build after that must work too (the damaged file has been replaced).
@@ -121,10 +125,27 @@ my $truncate = sub {
 	return "$fn: file is incomplete";
 };
 
+# Make the file look like one written by an older version of tundra: a
+# different magic number and no trailer. Such files are expected after an
+# upgrade, so they must be replaced without a warning.
+my $old_version = sub {
+	my ($fn, $path) = @_;
+	my $trailer_size = 16;
+	open(my $fh, '+<:raw', $path) or fail "couldn't open $path: $!";
+	my $magic;
+	read($fh, $magic, 4) == 4 or fail "couldn't read $path";
+	seek($fh, 0, 0);
+	print $fh pack('V', unpack('V', $magic) ^ 1);
+	close($fh) or fail "couldn't write $path: $!";
+	truncate($path, (-s $path) - $trailer_size) or fail "couldn't truncate $path: $!";
+	return (undef, "incomplete");
+};
+
 my @procs;
 foreach my $fn ('.tundra2.dag', '.tundra2.state', '.tundra2.scancache', '.tundra2.digestcache') {
 	push @procs, "Empty $fn" => sub { damage_and_rebuild($fn, $make_empty); };
 	push @procs, "Truncated $fn" => sub { damage_and_rebuild($fn, $truncate); };
+	push @procs, "Old-version $fn" => sub { damage_and_rebuild($fn, $old_version); };
 }
 
 deftest {
