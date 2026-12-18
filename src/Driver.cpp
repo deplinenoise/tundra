@@ -924,9 +924,14 @@ bool DriverSaveBuildState(Driver* self)
     const int         src_index = int(src_elem - src_data);
     const HashDigest *guid      = src_guids + src_index;
 
-    // If this node never computed an input signature (due to an error, or build cancellation), copy the old build progress over to retain the history.
-    // Only do this if the output files and aux output files agree with the previously stored build state.
-    if (elem->m_Progress < BuildProgress::kUnblocked)
+    // If this node didn't complete (due to an error, or build cancellation), copy the old build progress over to retain the history.
+    // The old state is copied as is, including its output file lists; if those no longer match the DAG, the next build
+    // rebuilds the node anyway (see OutputFilesDiffer).
+    //
+    // This must cover nodes that computed a new input signature but never ran their action - for example an
+    // expensive node waiting for a free slot when the build stopped. Saving the new signature for those would
+    // make the next build treat their old outputs as up to date.
+    if (elem->m_Progress != BuildProgress::kCompleted)
     {
       if (const HashDigest* old_guid = BinarySearch(old_guids, old_count, *guid))
       {
