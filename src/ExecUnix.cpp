@@ -18,6 +18,7 @@
 #include <sys/time.h>
 #include <sys/wait.h>
 #include <sys/resource.h>
+#include <poll.h>
 #include <stdio.h>
 #include <signal.h>
 #include <unistd.h>
@@ -412,7 +413,7 @@ ExecuteProcess(
 		int sort_key = 0;
 		int rfd_count = 2;
 		int rfds[2];
-		fd_set read_fds;
+		bool rfd_open[2] = { true, true };
 
 		rfds[0] = stdout_pipe[pipe_read];
 		rfds[1] = stderr_pipe[pipe_read];
@@ -430,48 +431,46 @@ ExecuteProcess(
 		if (echo_cmdline)
 			TerminalIoPrintf(job_id, -199, "%s\n", cmd_line);
 
-		/* Sit in a select loop over the two fds */
+		/* Sit in a poll loop over the two fds. (Not select(): it can't handle
+		 * descriptor numbers of FD_SETSIZE or more, which a build with many
+		 * open files reaches.) */
 
 		for (;;)
 		{
-			int fd;
-			int count;
-			int max_fd = 0;
-			struct timeval timeout;
-
-			/* don't select if we know both pipes are closed */
+			/* don't poll if we know both pipes are closed */
 			if (rfd_count > 0)
 			{
-				FD_ZERO(&read_fds);
+				struct pollfd pfds[2];
+				int pfd_index[2];
+				int pfd_count = 0;
 
-				for (fd = 0; fd < 2; ++fd)
+				for (int i = 0; i < 2; ++i)
 				{
-					if (rfds[fd])
+					if (rfd_open[i])
 					{
-						if (rfds[fd] > max_fd)
-							max_fd = rfds[fd];
-						FD_SET(rfds[fd], &read_fds);
+						pfds[pfd_count].fd      = rfds[i];
+						pfds[pfd_count].events  = POLLIN;
+						pfds[pfd_count].revents = 0;
+						pfd_index[pfd_count]     = i;
+						++pfd_count;
 					}
 				}
 
-				++max_fd;
-
-				timeout.tv_sec = 0;
-				timeout.tv_usec = 500000;
-
-				count = select(max_fd, &read_fds, NULL, NULL, &timeout);
+				int count = poll(pfds, pfd_count, 500);
 
 				if (-1 == count) // happens in gdb due to syscall interruption
 					continue;
 
-				for (fd = 0; fd < 2; ++fd)
+				for (int k = 0; k < pfd_count; ++k)
 				{
-					if (0 != rfds[fd] && FD_ISSET(rfds[fd], &read_fds))
+					/* POLLHUP/POLLERR: the pipe was closed or failed; read() reports which. */
+					if (pfds[k].revents & (POLLIN | POLLHUP | POLLERR))
 					{
-						if (0 != EmitData(job_id, /*is_stderr:*/ 1 == fd, sort_key++, rfds[fd]))
+						int i = pfd_index[k];
+						if (0 != EmitData(job_id, /*is_stderr:*/ 1 == i, sort_key++, rfds[i]))
 						{
 							/* Done with this FD. */
-							rfds[fd] = 0;
+							rfd_open[i] = false;
 							--rfd_count;
 						}
 					}
