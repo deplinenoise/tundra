@@ -447,6 +447,13 @@ function check_build_env(what, key, site, value)
   check_env_block(pseudo, key, value)
 end
 
+-- Check a shortcut key such as Defines in a Config declaration: a string or
+-- a filtered list of strings.
+function check_build_filter_list(what, key, site, value)
+  local pseudo = { Keyword = what, DeclSite = site }
+  check_filter_list(pseudo, key, value, false)
+end
+
 function _nodegen:customize_env(env, raw_data)
   -- available for subclasses
 end

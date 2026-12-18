@@ -112,6 +112,14 @@ local function setup_env(env, build_data, tuple, build_id)
     nodegen.replace_filtered_env_vars(env, env_tab, build_id, false)
   end
 
+  -- Shortcut keys such as Defines append to their environment variables,
+  -- like the same keys on units.
+  for key, env_key in pairs(buildfile.config_env_shortcuts) do
+    for value in iter_inherits(config, key) do
+      nodegen.append_filtered_env_vars(env, { [env_key] = value }, build_id, false)
+    end
+  end
+
   -- Run post-setup functions. This typically sets up implicit make functions.
   env:run_setup_functions()
   
@@ -198,6 +206,8 @@ local function check_env_blocks(build_data, configs)
         local check = nil
         if key == "Env" or key == "ReplaceEnv" then
           check = nodegen.check_build_env
+        elseif buildfile.config_env_shortcuts[key] then
+          check = nodegen.check_build_filter_list
         end
         if check then
           local ok, err = pcall(check, buildfile.settings_label(cfg, tab), key, buildfile.settings_site(cfg, tab, key), v)

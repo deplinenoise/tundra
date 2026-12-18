@@ -342,6 +342,7 @@ Config {
     Inherit = ...,
     Env = { ... },
     ReplaceEnv = { ... },
+    Defines = { ... },      -- config filtered; also Libs, Includes, ...
     Virtual = ...,
     SubConfigs = { ... },
 }
@@ -427,6 +428,49 @@ Config {
         CC = "/my/other/gcc",
     },
   },
+}
+-----------------------------------------------------------------------------
+
+==== Config Defines, Libs and other shortcut properties (optional)
+
+Configs can use the same shortcut properties as units instead of spelling out
+environment variables in `Env`. Each appends to its environment variable, after
+the config's `Env`, and supports configuration filtering:
+
+[width="90%",cols="4,9",options="header"]
+|=============================================================================
+|Property       |Appends to
+|`Defines`      |`CPPDEFS`
+|`Includes`     |`CPPPATH`
+|`Libs`         |`LIBS`
+|`LibPaths`     |`LIBPATH`
+|`Frameworks`   |`FRAMEWORKS`
+|`References`   |`CSLIBS`
+|`RefPaths`     |`CSLIBPATH`
+|=============================================================================
+
+Like other config properties, they can also be set in a table the config
+inherits; see `Inherit` below.
+
+.Config shortcut properties synopsis
+[source,lua]
+-----------------------------------------------------------------------------
+local common = {
+    Defines = {
+        { "_DEBUG"; Config = "*-*-debug" },
+        { "NDEBUG"; Config = "*-*-release" },
+    },
+}
+
+Build {
+    Configs = {
+        Config {
+            Name = "linux-gcc",
+            Inherit = common,
+            Libs = { "pthread" },
+            ...
+        },
+    },
 }
 -----------------------------------------------------------------------------
 
