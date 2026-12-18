@@ -36,7 +36,6 @@ our $curr_output_dir = "";
 our $curr_script = "";
 our $keep_sandbox = 0;
 our $objectroot = 't2-output';
-our $last_run_time = 0;
 
 sub fail($) {
   my $msg = shift;
@@ -80,8 +79,6 @@ sub run_tundra($;$) {
   my $config = shift;
   my $args = shift;
   $args = "" unless defined $args;
-
-  $last_run_time = time();
 
   my $cmdline = "$tundra_path $tundra_options -C $testdir $config";
   my $pid = open (my $child, "-|", "$cmdline 2>&1");
@@ -141,9 +138,6 @@ sub md5_output_file($) {
 
 sub update_file($$) {
     my ($fn, $data) = @_;
-
-  # Delay execution so that timestamps will differ
-  sleep 1 while time() <= $last_run_time + 1;
 
   print "UPDATE: $fn\n" if $DEBUG;
 
