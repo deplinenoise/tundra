@@ -6,13 +6,17 @@
 #include "MemoryMappedFile.hpp"
 #include "TestHarness.hpp"
 
+#include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <set>
 #include <string>
+#include <sys/resource.h>
 #include <thread>
 #include <unistd.h>
+#include <vector>
 
 using namespace t2;
 
@@ -211,6 +215,70 @@ TEST_F(ExecTest, CommandsDoNotInheritTundrasFiles)
   ASSERT_NE(-1, fd);
   ASSERT_TRUE(mapped);
   ASSERT_EQ(baseline.size(), inherited.size());
+}
+
+// Holds descriptors open and restores the open file limit on every exit
+// path, including a failed assertion.
+struct DescriptorHog
+{
+  struct rlimit    m_OldLimit;
+  bool             m_RestoreLimit = false;
+  std::vector<int> m_Fds;
+
+  ~DescriptorHog()
+  {
+    for (int f : m_Fds)
+      close(f);
+    if (m_RestoreLimit)
+      setrlimit(RLIMIT_NOFILE, &m_OldLimit);
+  }
+};
+
+// Commands must still run when the build has many files open, so that its
+// pipes get descriptor numbers beyond select()'s FD_SETSIZE limit.
+// (A regression to select() corrupts the stack rather than failing cleanly:
+// AddressSanitizer or _FORTIFY_SOURCE builds report it reliably.)
+TEST_F(ExecTest, WorksWithHighDescriptorNumbers)
+{
+  const int kTarget = FD_SETSIZE + 64;
+
+  DescriptorHog hog;
+
+  struct rlimit lim;
+  ASSERT_EQ(0, getrlimit(RLIMIT_NOFILE, &lim));
+  hog.m_OldLimit = lim;
+  if (lim.rlim_cur < rlim_t(kTarget + 64))
+  {
+    if (lim.rlim_max != RLIM_INFINITY && lim.rlim_max < rlim_t(kTarget + 64))
+    {
+      printf("skipped: can't raise the open file limit high enough\n");
+      return;
+    }
+    lim.rlim_cur = kTarget + 64;
+    ASSERT_EQ(0, setrlimit(RLIMIT_NOFILE, &lim));
+    hog.m_RestoreLimit = true;
+  }
+
+  int fd;
+  do
+  {
+    fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+    ASSERT_NE(-1, fd) << strerror(errno);
+    hog.m_Fds.push_back(fd);
+  } while (fd < kTarget);
+
+  // Every lower descriptor is now in use, so the command's pipes are
+  // allocated at or above FD_SETSIZE. Check that this really holds.
+  int probe = open("/dev/null", O_RDONLY | O_CLOEXEC);
+  ASSERT_GE(probe, FD_SETSIZE);
+  close(probe);
+
+  ::testing::internal::CaptureStdout();
+  int rc = ExecuteProcess("printf hello; exit 4", 0, nullptr, 0, /*echo_cmdline:*/ 1, nullptr).m_ReturnCode;
+  std::string out = ::testing::internal::GetCapturedStdout();
+
+  ASSERT_EQ(4, rc);
+  ASSERT_NE(std::string::npos, out.find("hello"));
 }
 
 #endif
