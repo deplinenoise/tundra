@@ -25,7 +25,7 @@ Build {
       Inherit = common,
       Tools = { "clang-osx" },
       DefaultOnHost = "macosx",
-      SupportedOnHosts = { "macosx" },
+      SupportedHosts = { "macosx" },
     },
   },
 

@@ -990,9 +990,19 @@ static bool RunExternalTool(const char* options, ...)
   va_end(args);
   option_str[sizeof(option_str)-1] = '\0';
 
-  EnvVariable env_var;
-  env_var.m_Name = "TUNDRA_FRONTEND_OPTIONS";
-  env_var.m_Value = option_str;
+  EnvVariable env_vars[2];
+  int env_var_count = 1;
+  env_vars[0].m_Name = "TUNDRA_FRONTEND_OPTIONS";
+  env_vars[0].m_Value = option_str;
+
+  // With debug messages on, show tundra's own Lua traceback for errors in
+  // build scripts, not just the user's frames.
+  if (GetLogFlags() & kDebug)
+  {
+    env_vars[env_var_count].m_Name = "TUNDRA_LUA_TRACEBACK";
+    env_vars[env_var_count].m_Value = "1";
+    ++env_var_count;
+  }
 
   if (const char* env_option = getenv("TUNDRA_DAGTOOL_FULLCOMMANDLINE"))
   {
@@ -1012,7 +1022,7 @@ static bool RunExternalTool(const char* options, ...)
 
   const bool echo = (GetLogFlags() & kDebug) ? true : false;
 
-  ExecResult result = ExecuteProcess(cmdline_to_use, 1, &env_var, 0, echo, nullptr);
+  ExecResult result = ExecuteProcess(cmdline_to_use, env_var_count, env_vars, 0, echo, nullptr);
 
   if (0 != result.m_ReturnCode)
   {

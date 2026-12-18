@@ -300,6 +300,11 @@ local native_blueprint = {
   PrecompiledHeader = {
     Help = "Enable precompiled header (if supported)",
     Type = "table",
+    Keys = {
+      Header = { Type = "string", Required = true },
+      Source = { Type = "string", Required = true },
+      Pass   = { Type = "pass", Required = true },
+    },
   },
   IdeGenerationHints = {
     Help = "Data to support control IDE file generation",

@@ -3,7 +3,7 @@ local common = {
   Env = {
     ISPCOPTS = {
       { "--arch=x86"; Config = "win32-*" },
-      { "--arch=x86-64"; Config = { "win64-*", "macosx-*" } },
+      { "--arch=x86-64"; Config = { "linux-*", "macosx-*" } },
     },
     CPPPATH = {
       -- Pick up generated ISPC headers from the object directory
@@ -28,7 +28,7 @@ Build {
       		Inherit = common,
 		},
 		Config {
-			Name = "linucx-gcc",
+			Name = "linux-gcc",
 			DefaultOnHost = "linux",
 			Tools = { "gcc", "ispc" },
       		Inherit = common,
