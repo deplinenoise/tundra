@@ -8,6 +8,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -15,6 +16,7 @@
 #include <string>
 #include <sys/resource.h>
 #include <thread>
+#include <time.h>
 #include <unistd.h>
 #include <vector>
 
@@ -103,6 +105,93 @@ TEST_F(ExecTest, EnvironmentReplacesExactNamesOnly)
   unsetenv("T2_AB");
   unsetenv("T2_ABC");
   unsetenv("T2_Z");
+}
+
+// All output a command writes must be shown, even when it exits immediately
+// after writing more than one read's worth to both stdout and stderr.
+TEST_F(ExecTest, OutputIsNotLostWhenCommandExits)
+{
+  const char* cmd = "printf '%060000d\\n' 0; printf '%060000d\\n' 0 >&2";
+
+  for (int i = 0; i < 20; ++i)
+  {
+    ::testing::internal::CaptureStdout();
+    ::testing::internal::CaptureStderr();
+    int rc = ExecuteProcess(cmd, 0, nullptr, 0, /*echo_cmdline:*/ 0, nullptr).m_ReturnCode;
+    std::string out = ::testing::internal::GetCapturedStdout();
+    std::string err = ::testing::internal::GetCapturedStderr();
+
+    ASSERT_EQ(0, rc);
+    ASSERT_EQ(60001u, out.size()) << "iteration " << i;
+    ASSERT_EQ(60001u, err.size()) << "iteration " << i;
+  }
+}
+
+// A command that leaves a background process running (which keeps the
+// output pipes open) must not make the build wait for that process.
+TEST_F(ExecTest, DoesNotWaitForBackgroundProcesses)
+{
+  time_t start = time(nullptr);
+  ::testing::internal::CaptureStdout();
+  int rc = ExecuteProcess("sleep 5 & echo started", 0, nullptr, 0, /*echo_cmdline:*/ 0, nullptr).m_ReturnCode;
+  std::string out = ::testing::internal::GetCapturedStdout();
+
+  ASSERT_EQ(0, rc);
+  ASSERT_LT(time(nullptr) - start, 3);
+  ASSERT_EQ("started\n", out);
+}
+
+// If the exit status can't be collected, that is a failure of the command,
+// not a signal - a signal would stop the whole build as if interrupted.
+TEST_F(ExecTest, LostExitStatusIsNotReportedAsSignal)
+{
+  // With SIGCHLD ignored, children are reaped automatically and waitpid() fails with ECHILD.
+  struct sigaction ignore, old;
+  memset(&ignore, 0, sizeof ignore);
+  ignore.sa_handler = SIG_IGN;
+  ASSERT_EQ(0, sigaction(SIGCHLD, &ignore, &old));
+
+  ::testing::internal::CaptureStdout();
+  ExecResult result = ExecuteProcess("true", 0, nullptr, 0, /*echo_cmdline:*/ 0, nullptr);
+  ::testing::internal::GetCapturedStdout();
+
+  sigaction(SIGCHLD, &old, nullptr);
+
+  ASSERT_NE(0, result.m_ReturnCode);
+  ASSERT_FALSE(result.m_WasSignalled);
+}
+
+static int FailingPoll(struct pollfd*, int, int)
+{
+  errno = ENOMEM;
+  return -1;
+}
+
+// If poll() fails, the command must not be left blocked writing to a pipe
+// that is full and no longer read - with tundra blocked waiting for it. And
+// the command failing because of that (SIGPIPE) is a failure of the command,
+// not a signal that would stop the whole build as if interrupted.
+TEST_F(ExecTest, PollFailureDoesNotHang)
+{
+  // A hang kills the test run (SIGALRM) instead of blocking it forever.
+  alarm(30);
+
+  ExecPollFunction saved = g_ExecPoll;
+  g_ExecPoll = FailingPoll;
+
+  ::testing::internal::CaptureStdout();
+  ::testing::internal::CaptureStderr();
+  // "exec", so that the shell doesn't stand between the command and tundra
+  // and report its death by SIGPIPE as an exit code.
+  ExecResult result = ExecuteProcess("exec head -c 1000000 /dev/zero", 0, nullptr, 0, /*echo_cmdline:*/ 0, nullptr);
+  ::testing::internal::GetCapturedStdout();
+  ::testing::internal::GetCapturedStderr();
+
+  g_ExecPoll = saved;
+  alarm(0);
+
+  ASSERT_NE(0, result.m_ReturnCode);
+  ASSERT_FALSE(result.m_WasSignalled);
 }
 
 // The descriptors a command has open after running "prefix", as listed by
