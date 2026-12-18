@@ -119,6 +119,15 @@ void MmapFileMap(MemoryMappedFile* self, const char *fn)
 
   const uint64_t file_size = GetFileSize64(file);
 
+  // Empty files can't be mapped (CreateFileMapping() fails with
+  // ERROR_FILE_INVALID). Treat them as unmappable without reporting an error,
+  // as on Unix: callers discard and regenerate the file.
+  if (0 == file_size)
+  {
+    CloseHandle(file);
+    return;
+  }
+
   HANDLE mapping = CreateFileMapping(file, NULL, PAGE_READONLY, DWORD(file_size >> 32), DWORD(file_size), NULL);
   if (nullptr == mapping)
   {
