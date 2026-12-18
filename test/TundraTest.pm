@@ -19,7 +19,7 @@ BEGIN {
     $VERSION = 1.00;
     @ISA = qw(Exporter);
     @EXPORT = qw(
-    &deftest &run_tundra &expect_contents &expect_output_contents
+    &deftest &run_tundra &run_tundra_expect_failure &expect_contents &expect_output_contents
     &output_file_exists
     &update_file &with_sandbox &bump_timestamp
     &md5_output_file
@@ -103,6 +103,22 @@ sub run_tundra($;$) {
   # Store away config & output dir for convenience later when checking results.
   $curr_config = $config;
   $curr_output_dir = catdir($objectroot, $curr_config . '-debug-default');
+}
+
+# Run tundra expecting it to fail (e.g. on a broken build script) and return
+# its output. Runs without -D, so errors are reported as users see them.
+sub run_tundra_expect_failure($) {
+  my $config = shift;
+
+  my $cmdline = "$tundra_path -C $testdir $config";
+  my $pid = open (my $child, "-|", "$cmdline 2>&1");
+  fail "cannot start tundra at $tundra_path: $!" unless defined($pid);
+
+  my $output = join("", <$child>);
+  close($child);
+
+  fail "tundra succeeded but was expected to fail; output:\n$output" if $? == 0;
+  return $output;
 }
 
 sub expect_contents($$) {

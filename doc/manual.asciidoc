@@ -293,10 +293,17 @@ Build {
     ScriptDirs = { ... },
     SyntaxExtensions = { ... },
     Passes = { ... },
-    ContentDigestExtensions { ... },
+    ContentDigestExtensions = { ... },
     Options = { ... },
+    Env = { ... },
+    ReplaceEnv = { ... },
+    IdeGenerationHints = { ... },
 }
 ---------------------------------------------------
+
+Tundra checks the build block and everything in it as it reads it: a key it
+doesn't know, such as a misspelled property name, is an error rather than
+being ignored. See <<build-script-errors>>.
 
 === Units (required)
 
@@ -429,6 +436,12 @@ If present, must be set to a table. This table will be scanned for values if
 they are not present in the Config table itself. This is useful to group common
 settings between configs in external tables. These external tables can also
 inherit settings further by applying a new `Inherit` property.
+
+`Inherit` takes a single table of settings, not a list of them; to combine
+several, chain them with `Inherit` as shown below. Inherited tables can only
+contain properties that a Config can. Mistakes in an inherited table that is
+held in a variable of the build file, as in the example below, are reported at
+the line in the table's definition.
 
 .Inherit Synopsis
 [source,lua]
@@ -615,6 +628,16 @@ when one of the config patterns match:
 ... { "bar.c", "qux.c"; Config = { "*-foo-*", "*-bar-*" } ...
 -------------------------------------------------------------------------------
 
+A pattern has up to four dash-separated parts, `platform-toolset-variant-subvariant`,
+where `*` matches anything; missing parts match anything. Every pattern must be
+able to match at least one configuration in the build block's `Configs`,
+including configurations for other hosts: a pattern for a configuration that is
+only built on another host is fine, but one that can never match (usually a
+typo, such as `"*-*-relase"`) is an error. Declare every configuration in
+`Configs` on all hosts, and use `SupportedHosts` to say where each one builds,
+rather than adding configurations to `Configs` only on some hosts. Besides its items, a filtered list can
+only contain the `Config` key, plus `SourceDir` in nested source lists.
+
 In order to combine multiple options all filtered lists can be nested
 arbitrarily; the filtering process flattens these lists. The following example
 results in `foo.c` always being included, while `bar.c` is only included in
@@ -694,7 +717,7 @@ unit. This is mostly useful for the `ExternalLibrary` unit type which serves as
 a bag of settings, but it can occasionally be useful with other unit types such
 as shared libraries to push say a certain define into the compilation options
 of everyone who links to this library. The propagate block can contain `Libs`,
-`Defines`, and so on.
+`Defines`, and so on, as well as `Env` and `ReplaceEnv` blocks.
 
 .Native Unit Propagate synopsis
 [source,lua]
@@ -729,14 +752,16 @@ If present, specifies a prefix to be applied to all files in the `Sources` list.
 ==== Native Unit Sources property
 
 An arbitrarily nested list of source files and filters. Elements in the lists
-can be either strings which are taken to be source files, or nodes, in which
-case their output files are used. It is therefore possible to call source
+can be either strings which are taken to be source files, or units and nodes,
+in which case their output files are used. Nested lists can have a `Config`
+filter and a `SourceDir` that applies to the files in them. It is therefore possible to call source
 generators in this block and then include their output files as inputs directly
 to the unit.
 
 ==== Native Unit Depends property
 
-A list of unit names which are the dependencies of this unit. Depending on a
+A list of unit names or units which are the dependencies of this unit, with
+optional configuration filtering. Naming a unit that doesn't exist is an error. Depending on a
 library unit has the side effect of linking with that archive. All `Propagate`
 blocks from dependencies will be applied to the depending unit.
 
@@ -1345,6 +1370,70 @@ Studio releases and in the rare case that it isn't, it can be made to work by
 simply changing the `Path`, `Version` and `Product` options to whatever you
 need.
 
+[[build-script-errors]]
+== Errors in build scripts
+
+Tundra reports mistakes in build scripts at the line in your scripts that
+caused them, in the form `file(line): error: message`, which editors and IDEs
+can jump to. A mistake found while Tundra generates the build graph is
+reported against the declaration of the unit concerned, with the chain of
+units being generated:
+
+-------------------------------------------------------------------------------
+units.lua(2): error: Program "foo": Depends: unknown unit "mylbi" (did you mean 'mylib'?)
+  while generating Program "foo" (declared at units.lua:2)
+  while generating the build graph for linux-gcc-debug
+-------------------------------------------------------------------------------
+
+Data that would have no effect is an error rather than being ignored:
+
+- unknown keys in the build block, configs, variants, passes, units, nested
+  source lists, `Env` and `Propagate` blocks, `DefRule` and the table its
+  `Setup` returns, usually with a suggestion for a misspelled name;
+- values of the wrong type, such as a number in a list of source files;
+- configuration patterns that can't match any declared configuration;
+- unknown units in `Depends`, `Default` and `Always`, and unknown passes and
+  sub-configurations.
+
+When a Lua error happens in your own code, such as a function called from a
+`DefRule` `Setup`, the error shows the stack of your build script functions
+involved, innermost first:
+
+-------------------------------------------------------------------------------
+units.lua(2): error: attempt to index field 'Options' (a nil value)
+  build script stack (innermost first):
+    units.lua:2: in function 'compute_output'
+    units.lua:6: in function 'outputs'
+    units.lua:14: in function <units.lua:13>
+  in Setup of DefRule "Gen" (defined at units.lua:9)
+  while generating Gen "gen" (declared at units.lua:20)
+-------------------------------------------------------------------------------
+
+Tundra's own Lua stack is shown only for errors that can't be traced to your
+scripts. To see it for every error, as when debugging Tundra itself, run with
+`-D`, or set the environment variable `TUNDRA_LUA_TRACEBACK=1`.
+
+=== Compatibility with older build scripts
+
+Earlier versions of Tundra ignored data they didn't use, so build scripts that
+worked with them can now fail with errors. In each case the data had no
+effect, so removing or correcting it either changes nothing or makes the
+build do what the script intended. Common cases:
+
+- Keys that no version of Tundra reads, such as `EngineOptions` in the build
+  block, or data of your own kept in a `Config` or a table it inherits. Keep
+  your own data in separate variables instead.
+- `Inherit = { common }`: `Inherit` takes the table itself, `Inherit = common`.
+  Wrapped in a list, the inherited settings were never applied.
+- `Env = { common_env }` in a unit or `Propagate` block: likewise pass the
+  table itself. Wrapped in a list, the settings were never applied.
+- Keys returned from a `DefRule`'s `Setup` other than those listed under
+  <<defrule-setup,Setup>>, such as `Label` or `Pass`. Use the rule's
+  `Annotation` and `Pass` properties, or the instance's `Pass`.
+- Misspelled names: properties, configuration patterns, unit names in
+  `Depends`, `Default` and `Always`, passes, `SubConfig`, `DefaultVariant` and
+  `DefaultSubVariant`.
+
 == Extending Tundra
 
 Tundra can be extended in three ways:
@@ -1487,6 +1576,39 @@ Build {
 
 -------------------------------------------------------------------------------
 
+The properties of a `DefRule` are:
+
+[width="90%",cols="4,9",options="header"]
+|=============================================================================
+|Key               |Description
+|`Name`            |Required. The keyword the rule defines, such as `GenerateFile`
+|`Command`         |Required. The command to run; `Setup` can override it per instance
+|`Blueprint`       |Required. The properties instances take, as for unit extensions below
+|`Setup`           |Required. A function `(env, data)` that returns the inputs and outputs of one instance
+|`Annotation`      |The label shown while building; defaults to `"<Name> $(<)"`
+|`Pass`            |The pass instances build in, unless they give their own `Pass`
+|`ImplicitInputs`  |Files every instance depends on, such as the generator script
+|`ConfigInvariant` |If `true`, instances with the same inputs and outputs are shared across configurations
+|`Preprocess`      |A function that receives an instance's data and returns it, possibly modified, before it is checked
+|=============================================================================
+
+[[defrule-setup]]
+`Setup` returns a table with these keys:
+
+[width="90%",cols="4,9",options="header"]
+|=============================================================================
+|Key              |Description
+|`InputFiles`     |Required. A list of input file names
+|`OutputFiles`    |Required. A list of output file names
+|`ImplicitInputs` |More files this instance depends on, added to the rule's `ImplicitInputs`
+|`Scanner`        |A scanner for implicit dependencies of the inputs
+|`Command`        |A command to use instead of the rule's `Command`
+|=============================================================================
+
+Unknown keys in either table are errors. If `Setup` or `Preprocess` raises a
+Lua error, the error is reported with the stack of build script functions
+involved and the instance being generated; see <<build-script-errors>>.
+
 === Adding unit extensions
 
 Unit extensions hook capture data during parsing which can later be transformed
@@ -1582,7 +1704,7 @@ keys are always added for consistency:
 |`Pass`         |The pass the unit should build in
 |`SourceDir`    |An alternate source directory, used for all `source_list` data
 |`Config`       |Configuration filter
-|`SubConfigs`   |Sub-configuration filter
+|`SubConfig`    |Sub-configuration filter
 |=============================================================================
 
 This means you should never list them in your blueprint as they are always
@@ -1597,13 +1719,18 @@ When filling in your data blueprint, the following types are supported:
 |Type name      |Accepted values
 |`string`       |Any string value
 |`boolean`      |Boolean `true` or `false`
-|`table`        |Any table value, or single string which will be wrapped in table
-|`filter_table` |Table which will be configuration filtered
+|`table`        |Any table value, or single string which will be wrapped in table.
+                 Add `Keys`, a table of key names to blueprint entries, to accept only those
+                 keys and check their values, e.g.
+                 `Keys = { Header = { Type = "string", Required = true } }`
+|`filter_table` |Table which will be configuration filtered: strings, units and nested
+                 filtered lists. For `DeclToEnvMappings` shortcuts, only strings.
 |`source_list`  |Table which is taken to contain source files (implicit actions will be run).
                  Pass in the name of an environment variable in `ExtensionKey` to control which
                  source extensions are accepted. Other source files will be discarded.
-|`pass`         |A valid pass name string
+|`pass`         |The name of a pass declared in the build block
 |`depends`      |A list of names or unit references
+|`config`       |A configuration pattern or a list of them
 |=============================================================================
 
 Data is transformed before being passed to the `create_dag` function:

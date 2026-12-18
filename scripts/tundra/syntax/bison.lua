@@ -5,6 +5,7 @@ local path = require "tundra.path"
 DefRule {
   Name = "Bison",
   Command = "", -- Replaced on a per-instance basis.
+  Annotation = "Bison $(@)",
   ConfigInvariant = true,
 
   Blueprint = {
@@ -31,8 +32,6 @@ DefRule {
       outputs[#outputs + 1] = out_hdr
     end
     return {
-      Pass = data.Pass,
-      Label = "Bison $(@)",
       Command = "$(BISON) $(BISONOPT) " .. defopt .. " --output-file=$(@:[1]) $(<)",
       InputFiles = { src },
       OutputFiles = outputs,

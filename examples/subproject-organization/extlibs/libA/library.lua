@@ -21,13 +21,9 @@ StaticLibrary {
       _G.LIBROOT_LIBA .. "libHeader.h",
       _G.LIBROOT_LIBA .. "libImplementation.cpp",
    },
-   Env = {
-      commonEnv,
-   },
+   Env = commonEnv,
    Propagate = {
-      Env = {
-        commonEnv,
-      },
+      Env = commonEnv,
    },
 }
 

@@ -2,9 +2,7 @@
 my $build_file = <<END;
 local native = require 'tundra.native'
 Build {
-	EngineOptions = {
-		UseDigestSigning = 1,
-	},
+	ContentDigestExtensions = { ".c", ".h" },
 	Configs = {
 		Config {
 			Name = "foo-bar",
