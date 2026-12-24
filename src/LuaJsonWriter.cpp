@@ -110,7 +110,7 @@ static void WriteEscapedString(BufferedWriter* w, const char* str, size_t len)
   for (size_t i = 0; i < len; ++i)
   {
     char ch = str[i];
-    char escape_code = s_EscapeTable[(uint32_t) ch];
+    char escape_code = s_EscapeTable[(uint8_t) ch];
 
     if (escape_code)
     {

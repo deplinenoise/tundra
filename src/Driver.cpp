@@ -263,6 +263,17 @@ static bool DriverCheckDagSignatures(Driver* self)
     }
   }
 
+  // Check environment variables read by the lua code. There is one entry per
+  // distinct name, so this does no more getenv() calls than the scripts did.
+  for (const DagEnvSignature& sig : dag_data->m_EnvSignatures)
+  {
+    if (CalculateEnvSignatureFor(sig.m_Name) != sig.m_Digest)
+    {
+      Log(kInfo, "DAG out of date: environment variable change for %s", sig.m_Name.Get());
+      return false;
+    }
+  }
+
   // Check directory listing fingerprints
   // Note that the digest computation in here must match the one in LuaListDirectory
   // The digests computed there are stored in the signature block by Lua code.

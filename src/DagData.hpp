@@ -78,6 +78,15 @@ struct DagGlobSignature
 };
 static_assert(sizeof(HashDigest) + sizeof(FrozenString) == sizeof(DagGlobSignature), "struct layout");
 
+// An OS environment variable read by the build scripts. Only a digest of the
+// value is stored, as values can be long (PATH) or secret (access tokens).
+struct DagEnvSignature
+{
+  FrozenString      m_Name;
+  HashDigest        m_Digest;
+};
+static_assert(sizeof(HashDigest) + sizeof(FrozenString) == sizeof(DagEnvSignature), "struct layout");
+
 struct EnvVarData
 {
   FrozenString m_Name;
@@ -123,7 +132,7 @@ struct PassData
 
 struct DagData
 {
-  static const uint32_t         MagicNumber   = 0x1589010f ^ kTundraHashMagic;
+  static const uint32_t         MagicNumber   = 0x15890110 ^ kTundraHashMagic;
 
   uint32_t                      m_MagicNumber;
 
@@ -153,6 +162,7 @@ struct DagData
 
   FrozenArray<DagFileSignature> m_FileSignatures;
   FrozenArray<DagGlobSignature> m_GlobSignatures;
+  FrozenArray<DagEnvSignature>  m_EnvSignatures;
   
   // Hashes of filename extensions to use SHA-1 digest signing instead of timestamp signing.
   FrozenArray<uint32_t>         m_ShaExtensionHashes;
