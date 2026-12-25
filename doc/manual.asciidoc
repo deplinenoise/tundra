@@ -256,7 +256,11 @@ A Tundra build is more complex compared to a traditional build system such as
 Make, mostly for performance reasons:
 
 - The main program (`tundra2`) is run
-- The driver will check to see if the DAG data is up to date
+- The driver will check to see if the DAG data is up to date. It is out of date
+  if a Lua file, a globbed directory or an OS environment variable read by the
+  build scripts (with `os.getenv` or `native.getenv`) has changed. Avoid reading
+  `PWD`: the shell that starts the DAG generator can change it, so a change can
+  be missed or reported needlessly
 - If it is not, the DAG generator (by default `t2-lua`) is called automatically
   * Run the project's +tundra.lua+ script to set options
   * Load toolsets, syntax files and other information as required by the configuration script

@@ -843,6 +843,36 @@ static bool CompileDag(const JsonObjectValue* root, BinaryWriter* writer, MemAll
     BinarySegmentWriteNullPointer(main_seg);
   }
 
+  // The values are read here rather than in the DAG generator, because that
+  // process gets variables of its own (see RunExternalTool) which would never
+  // match the environment DriverCheckDagSignatures() sees.
+  if (const JsonArrayValue* env_sigs = FindArrayValue(root, "EnvSignatures"))
+  {
+    size_t count = env_sigs->m_Count;
+    BinarySegmentWriteInt32(main_seg, (int) count);
+    BinarySegmentWritePointer(main_seg, BinarySegmentPosition(aux_seg));
+    for (size_t i = 0; i < count; ++i)
+    {
+      const JsonStringValue* name_value = env_sigs->m_Values[i]->AsString();
+      if (!name_value)
+      {
+        fprintf(stderr, "bad EnvSignatures data (EnvSignatures must contain strings)\n");
+        return false;
+      }
+
+      const char* name = name_value->m_String;
+      HashDigest digest = CalculateEnvSignatureFor(name);
+
+      WriteStringPtr(aux_seg, str_seg, name);
+      BinarySegmentWrite(aux_seg, (char*) &digest, sizeof digest);
+    }
+  }
+  else
+  {
+    BinarySegmentWriteInt32(main_seg, 0);
+    BinarySegmentWriteNullPointer(main_seg);
+  }
+
   // Emit hashes of file extensions to sign using SHA-1 content digest instead of the normal timestamp signing.
   if (const JsonArrayValue* sha_exts = FindArrayValue(root, "ContentDigestExtensions"))
   {

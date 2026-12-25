@@ -176,6 +176,15 @@ static void DumpDag(const DagData* data)
     printf("digest          : %s\n", digest_str);
   }
 
+  printf("\nenvironment variable signatures:\n");
+  for (const DagEnvSignature& sig : data->m_EnvSignatures)
+  {
+    char digest_str[kDigestStringSize];
+    DigestToString(digest_str, sig.m_Digest);
+    printf("name            : %s\n", sig.m_Name.Get());
+    printf("digest          : %s\n", digest_str);
+  }
+
   printf("\nSHA-1 signatures enabled for extension hashes:\n");
   for (const uint32_t ext : data->m_ShaExtensionHashes)
   {
