@@ -12,6 +12,7 @@
 #include "FileSign.hpp"
 
 #include <stdlib.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdarg.h>
 #include <algorithm>
@@ -842,6 +843,36 @@ static bool CompileDag(const JsonObjectValue* root, BinaryWriter* writer, MemAll
     BinarySegmentWriteNullPointer(main_seg);
   }
 
+  // The values are read here rather than in the DAG generator, because that
+  // process gets variables of its own (see RunExternalTool) which would never
+  // match the environment DriverCheckDagSignatures() sees.
+  if (const JsonArrayValue* env_sigs = FindArrayValue(root, "EnvSignatures"))
+  {
+    size_t count = env_sigs->m_Count;
+    BinarySegmentWriteInt32(main_seg, (int) count);
+    BinarySegmentWritePointer(main_seg, BinarySegmentPosition(aux_seg));
+    for (size_t i = 0; i < count; ++i)
+    {
+      const JsonStringValue* name_value = env_sigs->m_Values[i]->AsString();
+      if (!name_value)
+      {
+        fprintf(stderr, "bad EnvSignatures data (EnvSignatures must contain strings)\n");
+        return false;
+      }
+
+      const char* name = name_value->m_String;
+      HashDigest digest = CalculateEnvSignatureFor(name);
+
+      WriteStringPtr(aux_seg, str_seg, name);
+      BinarySegmentWrite(aux_seg, (char*) &digest, sizeof digest);
+    }
+  }
+  else
+  {
+    BinarySegmentWriteInt32(main_seg, 0);
+    BinarySegmentWriteNullPointer(main_seg);
+  }
+
   // Emit hashes of file extensions to sign using SHA-1 content digest instead of the normal timestamp signing.
   if (const JsonArrayValue* sha_exts = FindArrayValue(root, "ContentDigestExtensions"))
   {
@@ -917,7 +948,28 @@ static bool CreateDagFromJsonData(char* json_memory, const char* dag_fn)
 
       result = CompileDag(obj, &writer, &heap, &scratch);
 
-      result = result && BinaryWriterFlush(&writer, dag_fn);
+      if (result)
+      {
+        // Write to a temporary file and rename it into place, so an
+        // interrupted write never leaves a partial DAG behind.
+        char tmp_fn[kMaxPathLength];
+        snprintf(tmp_fn, sizeof tmp_fn, "%s.tmp", dag_fn);
+        tmp_fn[sizeof(tmp_fn) - 1] = '\0';
+
+        // BinaryWriterFlush() reports and removes a file it couldn't write.
+        result = BinaryWriterFlush(&writer, tmp_fn);
+
+        if (result && !RenameFile(tmp_fn, dag_fn))
+        {
+#if defined(TUNDRA_UNIX)
+          Log(kError, "couldn't rename %s to %s: %s", tmp_fn, dag_fn, strerror(errno));
+#else
+          Log(kError, "couldn't rename %s to %s", tmp_fn, dag_fn);
+#endif
+          remove(tmp_fn);
+          result = false;
+        }
+      }
 
       BinaryWriterDestroy(&writer);
     }
@@ -968,9 +1020,19 @@ static bool RunExternalTool(const char* options, ...)
   va_end(args);
   option_str[sizeof(option_str)-1] = '\0';
 
-  EnvVariable env_var;
-  env_var.m_Name = "TUNDRA_FRONTEND_OPTIONS";
-  env_var.m_Value = option_str;
+  EnvVariable env_vars[2];
+  int env_var_count = 1;
+  env_vars[0].m_Name = "TUNDRA_FRONTEND_OPTIONS";
+  env_vars[0].m_Value = option_str;
+
+  // With debug messages on, show tundra's own Lua traceback for errors in
+  // build scripts, not just the user's frames.
+  if (GetLogFlags() & kDebug)
+  {
+    env_vars[env_var_count].m_Name = "TUNDRA_LUA_TRACEBACK";
+    env_vars[env_var_count].m_Value = "1";
+    ++env_var_count;
+  }
 
   if (const char* env_option = getenv("TUNDRA_DAGTOOL_FULLCOMMANDLINE"))
   {
@@ -990,7 +1052,7 @@ static bool RunExternalTool(const char* options, ...)
 
   const bool echo = (GetLogFlags() & kDebug) ? true : false;
 
-  ExecResult result = ExecuteProcess(cmdline_to_use, 1, &env_var, 0, echo, nullptr);
+  ExecResult result = ExecuteProcess(cmdline_to_use, env_var_count, env_vars, 0, echo, nullptr);
 
   if (0 != result.m_ReturnCode)
   {

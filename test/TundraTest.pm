@@ -10,6 +10,7 @@ use File::Path qw(make_path remove_tree);
 use File::Spec::Functions qw(splitpath catdir catpath);
 use File::stat;
 use Digest::MD5 qw(md5_hex);
+use Time::HiRes ();
 
 BEGIN {
     use Exporter ();
@@ -18,7 +19,7 @@ BEGIN {
     $VERSION = 1.00;
     @ISA = qw(Exporter);
     @EXPORT = qw(
-    &deftest &run_tundra &expect_contents &expect_output_contents
+    &deftest &run_tundra &run_tundra_expect_failure &expect_contents &expect_output_contents
     &output_file_exists
     &update_file &with_sandbox &bump_timestamp
     &md5_output_file
@@ -36,7 +37,6 @@ our $curr_output_dir = "";
 our $curr_script = "";
 our $keep_sandbox = 0;
 our $objectroot = 't2-output';
-our $last_run_time = 0;
 
 sub fail($) {
   my $msg = shift;
@@ -81,8 +81,6 @@ sub run_tundra($;$) {
   my $args = shift;
   $args = "" unless defined $args;
 
-  $last_run_time = time();
-
   my $cmdline = "$tundra_path $tundra_options -C $testdir $config";
   my $pid = open (my $child, "-|", "$cmdline 2>&1");
   fail "cannot start tundra at $tundra_path: $!" unless defined($pid);
@@ -105,6 +103,22 @@ sub run_tundra($;$) {
   # Store away config & output dir for convenience later when checking results.
   $curr_config = $config;
   $curr_output_dir = catdir($objectroot, $curr_config . '-debug-default');
+}
+
+# Run tundra expecting it to fail (e.g. on a broken build script) and return
+# its output. Runs without -D, so errors are reported as users see them.
+sub run_tundra_expect_failure($) {
+  my $config = shift;
+
+  my $cmdline = "$tundra_path -C $testdir $config";
+  my $pid = open (my $child, "-|", "$cmdline 2>&1");
+  fail "cannot start tundra at $tundra_path: $!" unless defined($pid);
+
+  my $output = join("", <$child>);
+  close($child);
+
+  fail "tundra succeeded but was expected to fail; output:\n$output" if $? == 0;
+  return $output;
 }
 
 sub expect_contents($$) {
@@ -142,18 +156,31 @@ sub md5_output_file($) {
 sub update_file($$) {
     my ($fn, $data) = @_;
 
-  # Delay execution so that timestamps will differ
-  sleep 1 while time() <= $last_run_time + 1;
-
   print "UPDATE: $fn\n" if $DEBUG;
 
   make_path(sandbox_dir_of($fn));
 
   my $targfn = sandbox_path($fn);
-  open O, '>', $targfn;
-  binmode O;
-  print O $data;
-  close O;
+  my $old_mtime = -e $targfn ? (Time::HiRes::stat($targfn))[9] : undef;
+
+  open(my $out, '>', $targfn) or fail "can't write $targfn: $!";
+  binmode $out;
+  print $out $data;
+  close($out) or fail "can't write $targfn: $!";
+
+  # Tundra sees that a file changed by its timestamp, but file timestamps only
+  # advance once per kernel tick (several milliseconds on Linux), so a rewrite
+  # soon after the build last read the file can keep its old timestamp. Give
+  # it a later one. The larger steps are for filesystems that store whole
+  # seconds (HFS+) or even seconds (FAT).
+  if (defined $old_mtime && (Time::HiRes::stat($targfn))[9] == $old_mtime) {
+    foreach my $step (0.01, 1, 2) {
+      my $t = $old_mtime + $step;
+      Time::HiRes::utime($t, $t, $targfn) or fail "can't set the timestamp of $targfn: $!";
+      return if (Time::HiRes::stat($targfn))[9] != $old_mtime;
+    }
+    fail "can't change the timestamp of $targfn";
+  }
 }
 
 sub bump_timestamp($) {

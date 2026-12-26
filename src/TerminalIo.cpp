@@ -25,12 +25,12 @@
  *   process text directly. The job id of the current TTY owner is stored in
  *   `s_PrintingJobIndex'.
  *
- * - exec_unix.c: We create pipes for stdout and stderr for all spawned child processes. We
- *   loop around these fds using select() until they both return EOF.
+ * - ExecUnix.cpp: We create pipes for stdout and stderr for all spawned child processes. We
+ *   loop around these fds using poll() until they both return EOF or the child exits.
  *
- * - exec_unix.c: Whenever select() returns we try to read up to kLineBufSize bytes. If
- *   there isn't anything to read, the fd is closed. The select loop will exit
- *   only when both stdout and stderr have been closed.
+ * - ExecUnix.cpp: Whenever poll() returns we try to read up to kLineBufSize bytes. A pipe
+ *   that reports EOF is closed. The loop ends when the child has exited (reading
+ *   whatever output is left in the pipes) or both stdout and stderr have been closed.
  *
  * - The data read from child FDs is either
  *   a) Directly emitted to the build tool's stdout/stderr if the job owns the

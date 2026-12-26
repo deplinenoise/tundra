@@ -29,24 +29,27 @@ extern "C" {
 namespace t2
 {
 
+#if defined(TUNDRA_WIN32)
+// Convert a FILETIME (100ns ticks since 1601-01-01) to nanoseconds since the Unix epoch.
+static uint64_t FileTimeToNanos(const FILETIME& ft)
+{
+  static const uint64_t kEpochDiff = 0x019DB1DED53E8000LL; // 116444736000000000 100ns ticks
+  uint64_t ticks = uint64_t(ft.dwHighDateTime) << 32 | ft.dwLowDateTime;
+  if (ticks < kEpochDiff)
+    return 0;
+  return (ticks - kEpochDiff) * 100;
+}
+#endif
+
 FileInfo GetFileInfo(const char* path)
 {
   TimingScope timing_scope(&g_Stats.m_StatCount, &g_Stats.m_StatTimeCycles);
 
   FileInfo result;
-#if defined(TUNDRA_UNIX)
-  struct stat stbuf;
-#elif defined(TUNDRA_WIN32)
-  struct __stat64 stbuf;
-#endif
 
 #if defined(TUNDRA_UNIX)
+  struct stat stbuf;
   if (0 == stat(path, &stbuf))
-#elif defined(TUNDRA_WIN32_MINGW)
-  if (0 == _stat64(path, &stbuf))
-#elif defined(TUNDRA_WIN32)
-  if (0 == __stat64(path, &stbuf))
-#endif
   {
     uint32_t flags = FileInfo::kFlagExists;
 
@@ -55,8 +58,14 @@ FileInfo GetFileInfo(const char* path)
     else if ((stbuf.st_mode & S_IFMT) == S_IFREG)
       flags |= FileInfo::kFlagFile;
 
+#if defined(TUNDRA_APPLE)
+    const struct timespec& mtime = stbuf.st_mtimespec;
+#else
+    const struct timespec& mtime = stbuf.st_mtim;
+#endif
+
     result.m_Flags     = flags;
-    result.m_Timestamp = stbuf.st_mtime;
+    result.m_Timestamp = uint64_t(mtime.tv_sec) * 1000000000ull + uint64_t(mtime.tv_nsec);
     result.m_Size      = stbuf.st_size;
   }
   else
@@ -65,6 +74,30 @@ FileInfo GetFileInfo(const char* path)
     result.m_Timestamp = 0;
     result.m_Size      = 0;
   }
+#elif defined(TUNDRA_WIN32)
+  WIN32_FILE_ATTRIBUTE_DATA data;
+  if (GetFileAttributesExA(path, GetFileExInfoStandard, &data))
+  {
+    uint32_t flags = FileInfo::kFlagExists;
+
+    if (FILE_ATTRIBUTE_DIRECTORY & data.dwFileAttributes)
+      flags |= FileInfo::kFlagDirectory;
+    else
+      flags |= FileInfo::kFlagFile;
+
+    result.m_Flags     = flags;
+    result.m_Timestamp = FileTimeToNanos(data.ftLastWriteTime);
+    result.m_Size      = uint64_t(data.nFileSizeHigh) << 32 | data.nFileSizeLow;
+  }
+  else
+  {
+    DWORD err = GetLastError();
+    bool not_found = err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND || err == ERROR_INVALID_NAME;
+    result.m_Flags     = not_found ? 0 : FileInfo::kFlagError;
+    result.m_Timestamp = 0;
+    result.m_Size      = 0;
+  }
+#endif
 
   return result;
 }
@@ -177,15 +210,10 @@ void ListDirectory(
     if (ShouldFilter(find_data.cFileName, strlen(find_data.cFileName)))
       continue;
 
-    static const uint64_t kEpochDiff = 0x019DB1DED53E8000LL; // 116444736000000000 nsecs
-    static const uint64_t kRateDiff = 10000000; // 100 nsecs
-
-    uint64_t ft = uint64_t(find_data.ftLastWriteTime.dwHighDateTime) << 32 | find_data.ftLastWriteTime.dwLowDateTime;
-
     FileInfo info;
     info.m_Flags     = FileInfo::kFlagExists;
     info.m_Size      = uint64_t(find_data.nFileSizeHigh) << 32 | find_data.nFileSizeLow;
-    info.m_Timestamp = (ft - kEpochDiff) / kRateDiff;
+    info.m_Timestamp = FileTimeToNanos(find_data.ftLastWriteTime);
 
     if (FILE_ATTRIBUTE_DIRECTORY & find_data.dwFileAttributes)
       info.m_Flags |= FileInfo::kFlagDirectory;

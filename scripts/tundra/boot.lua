@@ -20,7 +20,7 @@ end
 
 function _G.errorf(msg, ...)
   local str = string.format(msg, ...)
-  error(str)
+  error(str, 2)
 end
 
 function _G.croak(msg, ...)
@@ -97,7 +97,8 @@ function generate_dag_data(build_script_fn, json_file)
     build_data.BuildData,
     build_data.Passes,
     build_data.Configs,
-    env)
+    env,
+    build_data)
 
   dagsave.save_dag_data(
     node_bindings,
@@ -135,7 +136,8 @@ function generate_ide_files(build_script_fn, ide_script)
     build_data.BuildData,
     build_data.Passes,
     build_data.Configs,
-    env)
+    env,
+    build_data)
 
   -- Lookup table for default nodes
   local default_nodes = {}

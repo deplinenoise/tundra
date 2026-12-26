@@ -24,6 +24,10 @@ void ComputeFileSignature(
 
   HashDigest CalculateGlobSignatureFor(const char* path, MemAllocHeap* heap, MemAllocLinear* scratch);
 
+  // Digest of the current value of an OS environment variable. A variable that
+  // is not set has a different digest from one set to the empty string.
+  HashDigest CalculateEnvSignatureFor(const char* name);
+
 }
 
 

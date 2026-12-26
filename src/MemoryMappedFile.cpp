@@ -51,12 +51,22 @@ void MmapFileMap(MemoryMappedFile* self, const char *fn)
   if (0 != fstat(fd, &stbuf))
     goto error;
 
-  self->m_Address    = mmap(NULL, stbuf.st_size, PROT_READ, MAP_FILE|MAP_PRIVATE, fd, 0);
-  self->m_Size       = stbuf.st_size;
-  self->m_SysData[0] = fd;
+  // mmap() rejects zero-length mappings; treat an empty file as unmappable.
+  if (stbuf.st_size <= 0)
+    goto error;
 
-  if (self->m_Address)
+  {
+    void* address = mmap(NULL, stbuf.st_size, PROT_READ, MAP_FILE|MAP_PRIVATE, fd, 0);
+
+    // mmap() signals failure with MAP_FAILED, not NULL.
+    if (MAP_FAILED == address || nullptr == address)
+      goto error;
+
+    self->m_Address    = address;
+    self->m_Size       = stbuf.st_size;
+    self->m_SysData[0] = fd;
     return;
+  }
 
 error:
   if (-1 != fd)
@@ -109,6 +119,23 @@ void MmapFileMap(MemoryMappedFile* self, const char *fn)
 
   const uint64_t file_size = GetFileSize64(file);
 
+  // Empty files can't be mapped (CreateFileMapping() fails with
+  // ERROR_FILE_INVALID). Treat them as unmappable without reporting an error,
+  // as on Unix: callers discard and regenerate the file.
+  if (0 == file_size)
+  {
+    CloseHandle(file);
+    return;
+  }
+
+  // A 32-bit process can't map a file bigger than its address space.
+  if (file_size > uint64_t(SIZE_MAX))
+  {
+    Log(kWarning, "%s: file too big to map", fn);
+    CloseHandle(file);
+    return;
+  }
+
   HANDLE mapping = CreateFileMapping(file, NULL, PAGE_READONLY, DWORD(file_size >> 32), DWORD(file_size), NULL);
   if (nullptr == mapping)
   {
@@ -117,7 +144,9 @@ void MmapFileMap(MemoryMappedFile* self, const char *fn)
     return;
   }
 
-  void* address = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, DWORD(file_size));
+  // A size of 0 maps the whole file. (Passing the size would truncate it to
+  // 32 bits, mapping only part of a file over 4GB while m_Size claims all of it.)
+  void* address = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0);
 
   if (nullptr == address)
   {

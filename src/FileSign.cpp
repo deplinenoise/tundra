@@ -5,6 +5,7 @@
 #include "DigestCache.hpp"
 #include "Buffer.hpp"
 #include <stdio.h>
+#include <stdlib.h>
 
 namespace t2
 {
@@ -162,6 +163,21 @@ t2::HashDigest CalculateGlobSignatureFor(const char* path, t2::MemAllocHeap* hea
 
     ctx.Destroy();
     return digest;
+}
+
+HashDigest CalculateEnvSignatureFor(const char* name)
+{
+  const char* value = getenv(name);
+
+  HashState h;
+  HashInit(&h);
+  HashAddInteger(&h, value ? 1 : 0);
+  if (value)
+    HashAddString(&h, value);
+
+  HashDigest digest;
+  HashFinalize(&h, &digest);
+  return digest;
 }
 
 }

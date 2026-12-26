@@ -22,7 +22,7 @@ Build {
 			SupportedHosts = { "linux" },
 			DefaultOnHost = "linux",
 			Tools = { "gcc" },
-			Inherit = { unix_options },
+			Inherit = unix_options,
 		},
 		--{
 		--	Name = "linux-clang",

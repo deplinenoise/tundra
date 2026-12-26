@@ -6,6 +6,9 @@ local path      = require "tundra.path"
 local depgraph  = require "tundra.depgraph"
 local buildfile = require "tundra.buildfile"
 local native    = require "tundra.native"
+local errors    = require "tundra.errors"
+
+local validators -- defined below
 
 local ide_backend = nil
 
@@ -14,80 +17,441 @@ local current = nil
 local _nodegen = { }
 _nodegen.__index = _nodegen
 
-local function syntax_error(msg, ...)
-  error { Class = 'syntax error', Message = string.format(msg, ...) }
+local function unit_label(self)
+  local name = self.Decl and self.Decl.Name
+  if type(name) == "string" then
+    return string.format("%s %q", self.Keyword or "unit", name)
+  end
+  return self.Keyword or "unit"
 end
 
-local function validate_boolean(name, value)
+-- Raise an error about a unit's declaration, at the place it was declared.
+-- 'path' says where in the declaration the problem is, e.g. "Sources[2]".
+local function decl_error(self, path, msg, ...)
+  local where = unit_label(self)
+  if path then
+    where = where .. ": " .. path
+  end
+  errors.raise_at(self.DeclSite, "%s: %s", where, string.format(msg, ...))
+end
+
+-- Everything a declaration can refer to: set by set_build_info() before
+-- units are parsed. When nil (e.g. when nodegen is used on its own), the
+-- checks that need it are skipped.
+local known = nil
+
+-- Lua pattern matching a build id for a Config filter pattern such as
+-- "win*-*-debug".
+local pattern_cache = {}
+local function get_cached_pattern(p)
+  local v = pattern_cache[p]
+  if not v then
+    local comp = '[%w_]+'
+    local sub_pattern = p:gsub('*', '[%%w_]+')
+    local platform, tool, variant, subvariant = unitgen.match_build_id(sub_pattern, comp)
+    v = string.format('^%s%%-%s%%-%s%%-%s$', platform, tool, variant, subvariant)
+    pattern_cache[p] = v
+  end
+  return v
+end
+
+local function part_matches_any(part, names)
+  local pat = '^' .. part:gsub('*', '[%%w_]+') .. '$'
+  for _, n in ipairs(names) do
+    if n:match(pat) then
+      return true
+    end
+  end
+  return false
+end
+
+-- Returns nil if 'pattern' can match some declared build id, or a
+-- description of why it can't.
+local pattern_problem_cache = {}
+local function config_pattern_problem(pattern)
+  if not known then
+    return nil
+  end
+  local cached = pattern_problem_cache[pattern]
+  if cached ~= nil then
+    return cached or nil
+  end
+
+  local result = false
+  local lpat = get_cached_pattern(pattern)
+  local found = false
+  for _, cfg in ipairs(known.Configs) do
+    for _, var in ipairs(known.Variants) do
+      for _, sub in ipairs(known.SubVariants) do
+        if (cfg .. '-' .. var .. '-' .. sub):match(lpat) then
+          found = true
+          break
+        end
+      end
+      if found then break end
+    end
+    if found then break end
+  end
+
+  if not found then
+    -- Name the first part that matches nothing, if there is one.
+    local platforms, toolsets = {}, {}
+    for _, cfg in ipairs(known.Configs) do
+      local p, t = unitgen.match_build_id(cfg)
+      platforms[#platforms + 1] = p
+      toolsets[#toolsets + 1] = t
+    end
+    local parts = { unitgen.match_build_id(pattern, '*') }
+    local kinds = {
+      { "platform", platforms },
+      { "toolset", toolsets },
+      { "variant", known.Variants },
+      { "subvariant", known.SubVariants },
+    }
+    for i, kind in ipairs(kinds) do
+      if not part_matches_any(parts[i], kind[2]) then
+        result = string.format("no configuration has the %s %q (known %ss: %s)",
+          kind[1], parts[i], kind[1], errors.list_names(util.make_lookup_table(kind[2])))
+        break
+      end
+    end
+    if not result then
+      result = string.format("it matches no declared configuration (configurations: %s; variants: %s; subvariants: %s)",
+        errors.list_names(known.Configs), errors.list_names(known.Variants), errors.list_names(known.SubVariants))
+    end
+  end
+
+  pattern_problem_cache[pattern] = result
+  return result or nil
+end
+
+-- Check a Config filter value: a pattern string or a (nested) list of them.
+local function check_config_filter(self, path, value)
+  local t = type(value)
+  if t == "string" then
+    local problem = config_pattern_problem(value)
+    if problem then
+      decl_error(self, path, "Config pattern %q can never match: %s", value, problem)
+    end
+  elseif t == "table" and not getmetatable(value) then
+    for k, v in pairs(value) do
+      if type(k) ~= "number" then
+        decl_error(self, path, "unexpected key '%s' in a list of Config patterns", tostring(k))
+      end
+      check_config_filter(self, string.format("%s[%d]", path, k), v)
+    end
+  else
+    decl_error(self, path, "expected a Config pattern such as \"*-gcc-*\" or a list of them, got %s", errors.describe_value(value))
+  end
+end
+
+local function is_unit_or_node(v)
+  return depgraph.is_node(v) or (type(v) == "table" and getmetatable(v) and rawget(v, "Decl") ~= nil)
+end
+
+-- Check a list of strings with optional nested lists carrying Config
+-- filters, as used by Defines, Libs, values in Env and so on:
+--   { "a", { "b", "c"; Config = "win*-*-*" } }
+-- With 'allow_units', items can also be units and DAG nodes; values that go
+-- into the environment can only be strings.
+local function check_filter_list(self, path, value, allow_units)
+  if type(value) == "string" then
+    return
+  end
+  if type(value) ~= "table" or getmetatable(value) then
+    decl_error(self, path, "expected a string or a list of strings, got %s", errors.describe_value(value))
+  end
+  for k, v in pairs(value) do
+    local kt = type(k)
+    if kt == "number" then
+      local sub = string.format("%s[%d]", path, k)
+      if type(v) == "table" and not getmetatable(v) then
+        check_filter_list(self, sub, v, allow_units)
+      elseif allow_units and is_unit_or_node(v) then
+        -- fine
+      elseif type(v) ~= "string" then
+        decl_error(self, sub, "expected a string or a nested list, got %s", errors.describe_value(v))
+      end
+    elseif k == "Config" then
+      check_config_filter(self, path .. ".Config", v)
+    else
+      decl_error(self, path, "unknown key '%s'%s; a filtered list can only have 'Config' besides its items",
+        tostring(k), errors.suggest(k, { "Config" }))
+    end
+  end
+end
+
+-- Check a source list: file names, units, DAG nodes and nested lists with
+-- optional Config filters and SourceDir settings.
+local function check_source_list(self, path, value, top)
+  for k, v in pairs(value) do
+    if type(k) == "number" then
+      local sub = string.format("%s[%d]", path, k)
+      local vt = type(v)
+      if vt == "string" or vt == "userdata" or depgraph.is_node(v) then
+        -- fine
+      elseif vt == "table" and getmetatable(v) and rawget(v, "Decl") then
+        -- a unit, e.g. the result of Glob { ... }
+      elseif vt == "table" and not getmetatable(v) then
+        check_source_list(self, sub, v, false)
+      else
+        decl_error(self, sub, "expected a file name, a unit or a nested list, got %s", errors.describe_value(v))
+      end
+    elseif k == "Config" then
+      check_config_filter(self, path .. ".Config", v)
+    elseif k == "SourceDir" and not top then
+      if type(v) ~= "string" then
+        decl_error(self, path .. ".SourceDir", "expected a directory name, got %s", errors.describe_value(v))
+      end
+    elseif k == "SourceDir" then
+      decl_error(self, path, "SourceDir has no effect at the top level of a source list; set SourceDir on the unit or on a nested list")
+    else
+      local allowed = top and { "Config" } or { "Config", "SourceDir" }
+      decl_error(self, path, "unknown key '%s'%s in a source list; allowed keys are: %s",
+        tostring(k), errors.suggest(k, allowed), table.concat(allowed, ", "))
+    end
+  end
+end
+
+-- Check an Env or ReplaceEnv block: environment variable names mapped to
+-- strings or filtered lists of strings.
+local function check_env_block(self, path, value)
+  for k, v in pairs(value) do
+    if type(k) ~= "string" then
+      decl_error(self, path, "expected environment variable names as keys, e.g. { CPPDEFS = { \"FOO\" } }, " ..
+        "but element [%s] is %s; to use a table of settings, pass it directly instead of in a list",
+        tostring(k), errors.describe_value(v))
+    end
+    check_filter_list(self, path and (path .. "." .. k) or k, v)
+  end
+end
+
+local function validate_boolean(self, name, value)
   if type(value) == "boolean" then
     return value
   end
-  syntax_error("%s: expected boolean value, got %q", name, type(value))
+  decl_error(self, name, "expected a boolean value, got %s", errors.describe_value(value))
 end
 
-local function validate_string(name, value)
+local function validate_number(self, name, value)
+  if type(value) == "number" then
+    return value
+  end
+  decl_error(self, name, "expected a number, got %s", errors.describe_value(value))
+end
+
+local function validate_string(self, name, value)
   if type(value) == "string" then
     return value
   end
-  syntax_error("%s: expected string value, got %q", name, type(value))
+  decl_error(self, name, "expected a string, got %s", errors.describe_value(value))
 end
 
-local function validate_pass(name, value)
-  if type(value) == "string" then
-    return value
-  else
-    syntax_error("%s: expected pass name, got %q", name, type(value))
+local function validate_pass(self, name, value)
+  if type(value) ~= "string" then
+    decl_error(self, name, "expected a pass name, got %s", errors.describe_value(value))
   end
+  if known and known.Passes and not known.Passes[value] then
+    decl_error(self, name, "%q is not a pass declared in Build's Passes%s (passes: %s)",
+      value, errors.suggest(value, known.Passes), errors.list_names(known.Passes))
+  end
+  return value
 end
 
-local function validate_table(name, value)
+local function validate_table(self, name, value, detail)
   -- A single string can be converted into a table value very easily
   local t = type(value)
-  if t == "table" then
-    return value
-  elseif t == "string" then
-    return { value }
-  else
-    syntax_error("%s: expected table value, got %q", name, t)
+  if t == "string" then
+    value = { value }
+  elseif t ~= "table" then
+    decl_error(self, name, "expected a table, got %s", errors.describe_value(value))
   end
+
+  -- Tables with a known layout: check their keys and values.
+  if detail and detail.Keys then
+    for key, _ in pairs(value) do
+      if not detail.Keys[key] then
+        decl_error(self, name, "unknown key '%s'%s; allowed keys are: %s",
+          tostring(key), errors.suggest(key, detail.Keys), errors.list_names(detail.Keys))
+      end
+    end
+    for key, sub in pairs(detail.Keys) do
+      local v = value[key]
+      if v == nil then
+        if sub.Required then
+          decl_error(self, name, "missing '%s'", key)
+        end
+      else
+        value[key] = validators[sub.Type](self, name .. "." .. key, v, sub)
+      end
+    end
+  end
+  return value
 end
 
-local function validate_config(name, value)
+local function validate_filter_table(self, name, value)
+  value = validate_table(self, name, value)
+  -- Shortcuts for environment variables (Defines, Libs, ...) only take strings.
+  local to_env = self.DeclToEnvMappings and self.DeclToEnvMappings[name]
+  check_filter_list(self, name, value, not to_env)
+  return value
+end
+
+local function validate_source_list(self, name, value)
+  value = validate_table(self, name, value)
+  check_source_list(self, name, value, true)
+  return value
+end
+
+local function validate_env_table(self, name, value)
+  if type(value) ~= "table" or getmetatable(value) then
+    decl_error(self, name, "expected a table of environment variables, got %s", errors.describe_value(value))
+  end
+  check_env_block(self, name, value)
+  return value
+end
+
+local function validate_propagate(self, name, value)
+  if type(value) ~= "table" or getmetatable(value) then
+    decl_error(self, name, "expected a table, got %s", errors.describe_value(value))
+  end
+  -- Env and ReplaceEnv blocks, and the unit's shortcut keys (Defines, ...)
+  local allowed = { Env = true, ReplaceEnv = true }
+  for k, _ in util.nil_pairs(self.DeclToEnvMappings) do
+    allowed[k] = true
+  end
+  for k, v in pairs(value) do
+    if k == "Env" or k == "ReplaceEnv" then
+      value[k] = validate_env_table(self, name .. "." .. k, v)
+    elseif allowed[k] then
+      value[k] = validate_table(self, name .. "." .. k, v)
+      check_filter_list(self, name .. "." .. k, value[k], false)
+    else
+      decl_error(self, name, "unknown key '%s'%s; Propagate can hold: %s",
+        tostring(k), errors.suggest(k, allowed), errors.list_names(allowed))
+    end
+  end
+  return value
+end
+
+local function validate_config(self, name, value)
   if type(value) == "table" or type(value) == "string" then
+    check_config_filter(self, name, value)
     return value
   end
-  syntax_error("%s: expected config, got %q", name, type(value))
+  decl_error(self, name, "expected a Config pattern or a list of them, got %s", errors.describe_value(value))
 end
 
-local validators = {
+local function validate_subconfig(self, name, value)
+  if type(value) ~= "string" then
+    decl_error(self, name, "expected a SubConfig name, got %s", errors.describe_value(value))
+  end
+  if known and not known.SubConfigNames[value] then
+    if next(known.SubConfigNames) then
+      decl_error(self, name, "%q is not a SubConfig of any configuration%s (SubConfigs: %s)",
+        value, errors.suggest(value, known.SubConfigNames), errors.list_names(known.SubConfigNames))
+    else
+      decl_error(self, name, "no configuration has SubConfigs, so SubConfig %q would have no effect", value)
+    end
+  end
+  return value
+end
+
+local function validate_depends(self, name, value)
+  local function check(path, v, top)
+    local t = type(v)
+    if t == "string" then
+      return
+    elseif t == "table" and getmetatable(v) and rawget(v, "Decl") then
+      return
+    elseif t == "table" and not getmetatable(v) then
+      for k, item in pairs(v) do
+        if type(k) == "number" then
+          check(string.format("%s[%d]", path, k), item, false)
+        elseif k == "Config" then
+          check_config_filter(self, path .. ".Config", item)
+        else
+          decl_error(self, path, "unknown key '%s'%s; Depends lists can only have 'Config' besides unit names",
+            tostring(k), errors.suggest(k, { "Config" }))
+        end
+      end
+    else
+      decl_error(self, path, "expected a unit name, a unit or a nested list, got %s", errors.describe_value(v))
+    end
+  end
+  check(name, value, true)
+  return value
+end
+
+validators = {
   ["string"] = validate_string,
   ["pass"] = validate_pass,
   ["table"] = validate_table,
-  ["filter_table"] = validate_table,
-  ["source_list"] = validate_table,
+  ["filter_table"] = validate_filter_table,
+  ["env_table"] = validate_env_table,
+  ["propagate"] = validate_propagate,
+  ["depends"] = validate_depends,
+  ["source_list"] = validate_source_list,
   ["boolean"] = validate_boolean,
+  ["number"] = validate_number,
   ["config"] = validate_config,
+  ["subconfig"] = validate_subconfig,
 }
 
 function _nodegen:validate()
   local decl = self.Decl
-  for name, detail in pairs(assert(self.Blueprint)) do
+  local blueprint = assert(self.Blueprint)
+  for name, detail in pairs(blueprint) do
     local val = decl[name]
-    if not val then
+    if val == nil then
       if detail.Required then
-        syntax_error("%s: missing argument: '%s'", self.Keyword, name)
+        decl_error(self, nil, "missing argument '%s'", name)
       end
       -- ok, optional value
     else
       local validator = validators[detail.Type]
-      decl[name] = validator(name, val)
+      decl[name] = validator(self, name, val, detail)
     end
   end
-  for name, detail in pairs(decl) do
-    if not self.Blueprint[name] then
-      syntax_error("%s: unsupported argument: '%s'", self.Keyword, name)
+  for name, _ in pairs(decl) do
+    if not blueprint[name] then
+      if type(name) == "string" then
+        local allowed = {}
+        for k, _ in pairs(blueprint) do
+          if k:sub(1, 2) ~= "__" then allowed[k] = true end
+        end
+        decl_error(self, nil, "unknown argument '%s'%s; %s takes: %s",
+          name, errors.suggest(name, allowed), self.Keyword, errors.list_names(allowed))
+      else
+        decl_error(self, nil, "unexpected array element %s; arguments must be named, e.g. Name = \"foo\"",
+          errors.describe_value(decl[name]))
+      end
     end
   end
+end
+
+-- Record what declarations can refer to (see buildfile's KnownBuildIds).
+function set_build_info(info)
+  known = info
+  pattern_problem_cache = {}
+end
+
+-- Check an Env or ReplaceEnv block in a Build or Config declaration.
+-- 'what' names the declaration (e.g. Build), 'key' the block (Env or
+-- ReplaceEnv).
+function check_build_env(what, key, site, value)
+  local pseudo = { Keyword = what, DeclSite = site }
+  if type(value) ~= "table" or getmetatable(value) then
+    decl_error(pseudo, key, "expected a table of environment variables, got %s", errors.describe_value(value))
+  end
+  check_env_block(pseudo, key, value)
+end
+
+-- Check a shortcut key such as Defines in a Config declaration: a string or
+-- a filtered list of strings.
+function check_build_filter_list(what, key, site, value)
+  local pseudo = { Keyword = what, DeclSite = site }
+  check_filter_list(pseudo, key, value, false)
 end
 
 function _nodegen:customize_env(env, raw_data)
@@ -164,8 +528,6 @@ local function resolve_sources(env, items, accum, base_dir)
   for _, item in util.nil_ipairs(items) do
     local type_name = type(item)
 
-    assert(type_name ~= "function")
-
     if type_name == "userdata" then
       accum[#accum + 1] = item
     elseif type_name == "table" then
@@ -176,8 +538,9 @@ local function resolve_sources(env, items, accum, base_dir)
       else
         resolve_sources(env, item, accum, item.SourceDir or base_dir)
       end
+    elseif type_name ~= "string" then
+      errors.raise_at(nil, "expected a file name in source list, got %s", errors.describe_value(item))
     else
-      assert(type_name == "string")
       local ext = path.get_extension(item)
       if not ignored_exts[ext] then
         if not base_dir or path.is_absolute(item) then
@@ -213,7 +576,6 @@ local function analyze_sources(env, pass, list, suffixes)
     if t == "table" then
       return source_file
     end
-    assert(t == "string")
 
     local make = env:get_implicit_make_fn(source_file)
     if make then
@@ -225,7 +587,7 @@ local function analyze_sources(env, pass, list, suffixes)
 
   local function transform(output, fn)
     if type(fn) ~= "string" then
-      error(util.tostring(fn) .. " is not a string", 2)
+      errors.raise_at(nil, "expected a file name in source list, got %s", errors.describe_value(fn))
     end
 
     local t = implicit_make(fn)
@@ -243,7 +605,7 @@ local function analyze_sources(env, pass, list, suffixes)
       deps[#deps + 1] = src
       src:insert_output_files(files, suffixes)
     elseif type(src) == "table" then
-      error("non-DAG node in source list at this point")
+      errors.raise_at(nil, "unexpected table in source list: %s", util.tostring(src))
     else
       files[#files + 1] = src
     end
@@ -295,16 +657,16 @@ local function find_named_node(name_or_dag)
   elseif type(name_or_dag) == "string" then
     local generator = current.units[name_or_dag]
     if not generator then
-      errorf("unknown node specified: %q", tostring(name_or_dag))
+      errors.raise_at(nil, "unknown unit %q%s", name_or_dag, errors.suggest(name_or_dag, current.units))
     end
     return generator:get_dag(current.default_env)
   else
-    errorf("illegal node specified: %q", tostring(name_or_dag))
+    errors.raise_at(nil, "expected a unit name or a unit, got %s", errors.describe_value(name_or_dag))
   end
 end
 
 -- Special resolver for dependencies in a nested (config-filtered) list.
-local function resolve_dependencies(decl, raw_deps, env)
+local function resolve_dependencies(unit, raw_deps, env)
   if not raw_deps then
     return {}
   end
@@ -315,13 +677,13 @@ local function resolve_dependencies(decl, raw_deps, env)
     if type(i) == "string" then
       local n = current.units[i]
       if not n then
-        errorf("%s: Unknown 'Depends' target %q", decl.Name, i)
+        decl_error(unit, "Depends", "unknown unit %q%s", i, errors.suggest(i, current.units))
       end
       return n
     elseif type(i) == "table" and getmetatable(i) and i.Decl then
       return i
     else
-      errorf("bad 'Depends' value of type %q", type(i))
+      decl_error(unit, "Depends", "expected a unit name or a unit, got %s", errors.describe_value(i))
     end
   end)
 end
@@ -336,9 +698,14 @@ local decl_transformers = {
   ["table"] = x_identity,
   ["config"] = x_identity,
   ["boolean"] = x_identity,
+  ["number"] = x_identity,
   ["pass"] = x_pass,
   ["source_list"] = x_source_list,
   ["filter_table"] = x_filter_table,
+  ["env_table"] = x_filter_table,
+  ["propagate"] = x_filter_table,
+  ["depends"] = x_identity,
+  ["subconfig"] = x_identity,
 }
 
 -- Create input data for the generator's DAG creation function based on the
@@ -369,19 +736,6 @@ function get_pass(self, name)
 
 end
 
-local pattern_cache = {}
-local function get_cached_pattern(p)
-  local v = pattern_cache[p]
-  if not v then
-    local comp = '[%w_]+'
-    local sub_pattern = p:gsub('*', '[%%w_]+')
-    local platform, tool, variant, subvariant = unitgen.match_build_id(sub_pattern, comp)
-    v = string.format('^%s%%-%s%%-%s%%-%s$', platform, tool, variant, subvariant)
-    pattern_cache[p] = v
-  end
-  return v
-end
-
 local function config_matches(pattern, build_id)
   local ptype = type(pattern)
   if ptype == "nil" then
@@ -397,7 +751,7 @@ local function config_matches(pattern, build_id)
     end
     return false
   else
-    error("bad 'Config' pattern type: " .. ptype)
+    errors.raise_at(nil, "bad Config pattern: %s", errors.describe_value(pattern))
   end
 end
 
@@ -459,7 +813,7 @@ function _nodegen:get_dag(parent_env)
 
       local function do_it()
         -- Before accessing the unit's dependencies, resolve them via filtering.
-        local deps = resolve_dependencies(self.Decl, self.Decl.Depends, unit_env)
+        local deps = resolve_dependencies(self, self.Decl.Depends, unit_env)
 
         self:configure_env(unit_env, deps)
         self:customize_env(unit_env, self.Decl, deps)
@@ -475,13 +829,17 @@ function _nodegen:get_dag(parent_env)
         dag = self:create_dag(unit_env, input_data, input_deps, parent_env)
 
         if not dag then
-          error("create_dag didn't generate a result node")
+          errors.raise_at(nil, "%s: create_dag didn't generate a result node", unit_label(self))
         end
       end
 
-      local success, result = xpcall(do_it, debug.traceback)
+      local success, result = xpcall(do_it, errors.handler)
       if not success then
-        croak("Error while generating DAG for unit %s:\n%s", self.Decl.Name or "UNNAMED", util.tostring(result))
+        -- Errors without a site of their own are reported against the
+        -- unit's declaration; the context lines show the chain of units.
+        errors.add_context(result, self.DeclSite, "while generating %s (declared at %s)",
+          unit_label(self), errors.format_site(self.DeclSite))
+        error(result, 0)
       end
 
     end
@@ -563,12 +921,15 @@ function _generate_dag(args)
 end
 
 function generate_dag(args)
-  local success, result = xpcall(function () return _generate_dag(args) end, buildfile.syntax_error_catcher)
+  local success, result = xpcall(function () return _generate_dag(args) end, errors.handler)
 
   if success then
     return result[1], result[2], result[3]
   else
-    croak("%s", result)
+    current = nil
+    errors.add_context(result, nil, "while generating the build graph for %s-%s",
+      args.Config.Name, args.Variant.Name)
+    errors.die(result)
   end
 
 end
@@ -578,7 +939,7 @@ function resolve_pass(name)
   if name then
     local p = current.passes[name]
     if not p then
-      syntax_error("%q is not a valid pass name", name)
+      errors.raise_at(nil, "%q is not a valid pass name%s", tostring(name), errors.suggest(name, current.passes))
     end
     return p
   else
@@ -606,19 +967,19 @@ end
 local common_blueprint = {
   Propagate = {
     Help = "Declarations to propagate to dependent units",
-    Type = "filter_table",
+    Type = "propagate",
   },
   Depends = {
      Help = "Dependencies for this node",
-     Type = "table", -- handled specially
+     Type = "depends",
   },
   Env = {
     Help = "Data to append to the environment for the unit",
-    Type = "filter_table",
+    Type = "env_table",
   },
   ReplaceEnv = {
     Help = "Data to replace in the environment for the unit",
-    Type = "filter_table",
+    Type = "env_table",
   },
   Pass = {
     Help = "Specify build pass",
@@ -634,7 +995,7 @@ local common_blueprint = {
   },
   SubConfig = {
     Help = "Specify sub-configuration this unit will build in",
-    Type = "config",
+    Type = "subconfig",
   },
   __DagNodes = {
     Help = "Internal node to keep track of DAG nodes generated so far",
@@ -676,14 +1037,21 @@ function add_evaluator(name, meta_tbl, blueprint)
     }
   end
 
-  for name, val in pairs(blueprint) do
-    local type_ = assert(val.Type)
+  for key, val in pairs(blueprint) do
+    if type(val) ~= "table" then
+      errors.raise("%s: Blueprint entry '%s' must be a table such as { Type = \"string\" }, got %s",
+        name, tostring(key), errors.describe_value(val))
+    end
+    local type_ = val.Type
     if not validators[type_] then
-      errorf("unsupported blueprint type %q", type_)
+      local types = {}
+      for t, _ in pairs(validators) do types[t] = true end
+      errors.raise("%s: Blueprint entry '%s' has unsupported Type %s (types: %s)",
+        name, tostring(key), errors.describe_value(type_), errors.list_names(types))
     end
 
     if val.Type == "source_list" and not val.ExtensionKey then
-      errorf("%s: source_list must provide ExtensionKey", name)
+      errors.raise("%s: Blueprint entry '%s' is a source_list and must provide ExtensionKey", name, tostring(key))
     end
   end
 
@@ -697,15 +1065,26 @@ end
 
 -- Called when processing build scripts, keywords is something previously
 -- registered as an evaluator here.
-function evaluate(eval_keyword, data)
+-- 'site' is where the declaration is in the user's scripts.
+function evaluate(eval_keyword, data, site)
   local meta_tbl = assert(_generator.Evaluators[eval_keyword])
 
+  if type(data) ~= "table" or getmetatable(data) then
+    errors.raise_at(site, "%s: expected a table of arguments, e.g. %s { Name = ... }, got %s",
+      eval_keyword, eval_keyword, errors.describe_value(data))
+  end
+
   -- Give the evaluator change to fix up the data before we validate it.
-  data = meta_tbl:preprocess_data(data)
+  data = meta_tbl:preprocess_data(data, site)
+
+  if type(data) ~= "table" then
+    errors.raise_at(site, "%s: preprocessing returned %s instead of a table", eval_keyword, errors.describe_value(data))
+  end
 
   local object = setmetatable({
     DagCache = {}, -- maps BUILD_ID -> dag node
-    Decl     = data
+    Decl     = data,
+    DeclSite = site,
   }, meta_tbl)
 
   -- Expose the dag cache to the raw input data so the IDE generator can find it later
@@ -828,13 +1207,74 @@ end
 -- Expose the DefRule helper which is used to register builder syntax in a
 -- simplified way.
 
+local ruledef_keys = util.make_lookup_table {
+  "Name", "Setup", "Command", "Blueprint", "Annotation", "Pass",
+  "ImplicitInputs", "ConfigInvariant", "Preprocess",
+}
+
+local setup_result_keys = util.make_lookup_table {
+  "InputFiles", "OutputFiles", "ImplicitInputs", "Scanner", "Command",
+}
+
+local function function_site(fn)
+  local info = debug.getinfo(fn, "S")
+  if info and errors.is_user_source(info.source) then
+    return { File = info.source:sub(2), Line = info.linedefined }
+  end
+  return nil
+end
+
 function _G.DefRule(ruledef)
-  local name      = assert(ruledef.Name, "Missing Name string in DefRule")
-  local setup_fn  = assert(ruledef.Setup, "Missing Setup function in DefRule " .. name)
-  local cmd       = assert(ruledef.Command, "Missing Command string in DefRule " .. name)
-  local blueprint = assert(ruledef.Blueprint, "Missing Blueprint in DefRule " .. name)
+  local site = errors.user_frame(2)
+
+  if type(ruledef) ~= "table" then
+    errors.raise_at(site, "DefRule: expected a table, got %s", errors.describe_value(ruledef))
+  end
+
+  local name = ruledef.Name
+  if type(name) ~= "string" then
+    errors.raise_at(site, "DefRule: missing Name string")
+  end
+  local what = string.format("DefRule %q", name)
+
+  errors.check_keys(ruledef, ruledef_keys, what, site)
+
+  local function check_type(key, expected, required)
+    local v = ruledef[key]
+    if v == nil then
+      if required then
+        errors.raise_at(site, "%s: missing %s", what, key)
+      end
+    elseif type(v) ~= expected then
+      errors.raise_at(site, "%s: %s must be a %s, got %s", what, key, expected, errors.describe_value(v))
+    end
+  end
+
+  check_type("Setup", "function", true)
+  check_type("Command", "string", true)
+  check_type("Blueprint", "table", true)
+  check_type("Annotation", "string", false)
+  check_type("Pass", "string", false)
+  check_type("ImplicitInputs", "table", false)
+  check_type("ConfigInvariant", "boolean", false)
+  check_type("Preprocess", "function", false)
+
+  if ruledef.Pass and known and known.Passes and not known.Passes[ruledef.Pass] then
+    errors.raise_at(site, "%s: %q is not a pass declared in Build's Passes%s", what,
+      ruledef.Pass, errors.suggest(ruledef.Pass, known.Passes))
+  end
+  for i, v in util.nil_pairs(ruledef.ImplicitInputs) do
+    if type(i) ~= "number" or type(v) ~= "string" then
+      errors.raise_at(site, "%s: ImplicitInputs must be a list of file names", what)
+    end
+  end
+
+  local setup_fn  = ruledef.Setup
+  local cmd       = ruledef.Command
+  local blueprint = ruledef.Blueprint
   local mt        = create_eval_subclass {}
   local annot     = ruledef.Annotation
+  local setup_site = function_site(setup_fn) or site
 
   if not annot then
     annot = name .. " $(<)"
@@ -842,26 +1282,68 @@ function _G.DefRule(ruledef)
 
   local preproc   = ruledef.Preprocess
 
-  local function verify_table(v, tag)
-    if not v then
-      errorf("No %s returned from DefRule %s", tag, name)
+  -- Run a user callback, keeping the user's frames from the Lua call stack
+  -- if it fails, and saying which rule the callback belongs to.
+  local function call_user(fn, label, ...)
+    local args = { ... }
+    local n = select('#', ...)
+    local ok, result = xpcall(function () return fn(unpack(args, 1, n)) end, errors.handler)
+    if not ok then
+      errors.add_context(result, nil, "in %s of %s (defined at %s)", label, what, errors.format_site(site))
+      error(result, 0)
     end
-
-    if type(v) ~= "table" then
-      errorf("%s returned from DefRule %s is not a table", tag, name)
-    end
+    return result
   end
 
-  local function make_node(input_files, output_files, env, data, deps, scanner, action)
+  local function file_list(setup_data, key, required)
+    local v = setup_data[key]
+    if v == nil then
+      if required then
+        errors.raise_at(setup_site, "Setup of %s returned no %s", what, key)
+      end
+      return nil
+    end
+    if type(v) ~= "table" then
+      errors.raise_at(setup_site, "%s returned from Setup of %s is %s, not a list of file names",
+        key, what, errors.describe_value(v))
+    end
+    for i, f in pairs(v) do
+      if type(i) ~= "number" or type(f) ~= "string" then
+        errors.raise_at(setup_site, "%s returned from Setup of %s: [%s] is %s, not a file name",
+          key, what, tostring(i), errors.describe_value(f))
+      end
+    end
+    return v
+  end
+
+  local function run_setup(env, data)
+    local setup_data = call_user(setup_fn, "Setup", env, data)
+    if type(setup_data) ~= "table" then
+      errors.raise_at(setup_site, "Setup of %s returned %s instead of a table", what, errors.describe_value(setup_data))
+    end
+    errors.check_keys(setup_data, setup_result_keys, "table returned by Setup of " .. what, setup_site)
+    file_list(setup_data, "InputFiles", true)
+    file_list(setup_data, "OutputFiles", true)
+    file_list(setup_data, "ImplicitInputs", false)
+    if setup_data.Command ~= nil and type(setup_data.Command) ~= "string" then
+      errors.raise_at(setup_site, "Command returned from Setup of %s is %s, not a string",
+        what, errors.describe_value(setup_data.Command))
+    end
+    return setup_data
+  end
+
+  local function make_node(setup_data, env, data, deps)
+    -- Implicit inputs can come from the rule and from Setup.
+    local implicit = util.merge_arrays(ruledef.ImplicitInputs, setup_data.ImplicitInputs)
     return depgraph.make_node {
       Env            = env,
       Label          = annot,
-      Action         = action,
+      Action         = setup_data.Command or cmd,
       Pass           = data.Pass or resolve_pass(ruledef.Pass),
-      InputFiles     = input_files,
-      OutputFiles    = output_files,
-      ImplicitInputs = ruledef.ImplicitInputs,
-      Scanner        = scanner,
+      InputFiles     = setup_data.InputFiles,
+      OutputFiles    = setup_data.OutputFiles,
+      ImplicitInputs = #implicit > 0 and implicit or nil,
+      Scanner        = setup_data.Scanner,
       Dependencies   = deps,
     }
   end
@@ -870,11 +1352,9 @@ function _G.DefRule(ruledef)
     local cache = {}
 
     function mt:create_dag(env, data, deps)
-      local setup_data = setup_fn(env, data)
+      local setup_data = run_setup(env, data)
       local input_files = setup_data.InputFiles
       local output_files = setup_data.OutputFiles
-      verify_table(input_files, "InputFiles")
-      verify_table(output_files, "OutputFiles")
 
       local mashup = { }
       for _, input in util.nil_ipairs(input_files) do
@@ -894,27 +1374,31 @@ function _G.DefRule(ruledef)
       if cache[key] then
         return cache[key]
       else
-        local node = make_node(input_files, output_files, env, data, deps, setup_data.Scanner, setup_data.Command or cmd)
+        local node = make_node(setup_data, env, data, deps)
         cache[key] = node
         return node
       end
     end
   else
     function mt:create_dag(env, data, deps)
-      local setup_data = setup_fn(env, data)
-      verify_table(setup_data.InputFiles, "InputFiles")
-      verify_table(setup_data.OutputFiles, "OutputFiles")
-      return make_node(setup_data.InputFiles, setup_data.OutputFiles, env, data, deps, setup_data.Scanner, setup_data.Command or cmd)
+      return make_node(run_setup(env, data), env, data, deps)
     end
   end
 
   if preproc then
-    function mt:preprocess_data(raw_data)
-      return preproc(raw_data)
+    function mt:preprocess_data(raw_data, decl_site)
+      local result = call_user(preproc, "Preprocess", raw_data)
+      return result
     end
   end
 
-  add_evaluator(name, mt, blueprint)
+  local ok, err = xpcall(function () add_evaluator(name, mt, blueprint) end, errors.handler)
+  if not ok then
+    if errors.is_user_error(err) then
+      err.Site = site
+    end
+    error(err, 0)
+  end
 end
 
 function _nodegen:preprocess_data(data)

@@ -1,6 +1,8 @@
 
 sub make_build_file($) {
 	my $use_digest = shift;
+	# Sign the inputs by content digest rather than timestamp.
+	my $digest_option = $use_digest ? "\tContentDigestExtensions = { \".input\" }," : "";
 	<<END;
 require 'tundra.syntax.testsupport'
 local native = require 'tundra.native'
@@ -12,9 +14,7 @@ Build {
       SupportedHosts = { native.host_platform },
 		}
 	},
-	EngineOptions = {
-		UseDigestSigning = $use_digest,
-	},
+$digest_option
 	Units = function()
 		UpperCaseFile {
 			Name = "foo",

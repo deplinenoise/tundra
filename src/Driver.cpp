@@ -105,11 +105,21 @@ static bool LoadFrozenData(const char* fn, MemoryMappedFile* result, const Froze
       goto error;
     }
 
-    // Check magic number
+    // Check magic number. Files from other versions of tundra (including
+    // older ones without a trailer) are expected and dropped quietly.
     if (data->m_MagicNumber != FrozenType::MagicNumber)
     {
       Log(kDebug, "%s: Bad magic number %08x - current is %08x",
           fn, data->m_MagicNumber, FrozenType::MagicNumber);
+      goto error;
+    }
+
+    // Reject files that were cut short (e.g. an interrupted write or a full
+    // disk) - their header can look valid while the data it points to is
+    // missing. See BinaryFileTrailer.
+    if (!BinaryFileIsComplete(mapping.m_Address, mapping.m_Size))
+    {
+      Log(kWarning, "%s: file is incomplete; ignoring it", fn);
       goto error;
     }
 
@@ -249,6 +259,17 @@ static bool DriverCheckDagSignatures(Driver* self)
     if (info.m_Timestamp != timestamp)
     {
       Log(kInfo, "DAG out of date: timestamp change for %s", path);
+      return false;
+    }
+  }
+
+  // Check environment variables read by the lua code. There is one entry per
+  // distinct name, so this does no more getenv() calls than the scripts did.
+  for (const DagEnvSignature& sig : dag_data->m_EnvSignatures)
+  {
+    if (CalculateEnvSignatureFor(sig.m_Name) != sig.m_Digest)
+    {
+      Log(kInfo, "DAG out of date: environment variable change for %s", sig.m_Name.Get());
       return false;
     }
   }
@@ -915,9 +936,14 @@ bool DriverSaveBuildState(Driver* self)
     const int         src_index = int(src_elem - src_data);
     const HashDigest *guid      = src_guids + src_index;
 
-    // If this node never computed an input signature (due to an error, or build cancellation), copy the old build progress over to retain the history.
-    // Only do this if the output files and aux output files agree with the previously stored build state.
-    if (elem->m_Progress < BuildProgress::kUnblocked)
+    // If this node didn't complete (due to an error, or build cancellation), copy the old build progress over to retain the history.
+    // The old state is copied as is, including its output file lists; if those no longer match the DAG, the next build
+    // rebuilds the node anyway (see OutputFilesDiffer).
+    //
+    // This must cover nodes that computed a new input signature but never ran their action - for example an
+    // expensive node waiting for a free slot when the build stopped. Saving the new signature for those would
+    // make the next build treat their old outputs as up to date.
+    if (elem->m_Progress != BuildProgress::kCompleted)
     {
       if (const HashDigest* old_guid = BinarySearch(old_guids, old_count, *guid))
       {

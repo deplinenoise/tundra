@@ -4,6 +4,7 @@
 #include "ScanData.hpp"
 #include "DigestCache.hpp"
 #include "MemoryMappedFile.hpp"
+#include "BinaryWriter.hpp"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -164,7 +165,7 @@ static void DumpDag(const DagData* data)
   for (const DagFileSignature& sig : data->m_FileSignatures)
   {
     printf("file            : %s\n", sig.m_Path.Get());
-    printf("timestamp       : %u\n", (unsigned int) sig.m_Timestamp);
+    printf("timestamp       : %llu\n", (unsigned long long) sig.m_Timestamp);
   }
   printf("\nglob signatures:\n");
   for (const DagGlobSignature& sig : data->m_GlobSignatures)
@@ -172,6 +173,15 @@ static void DumpDag(const DagData* data)
     char digest_str[kDigestStringSize];
     DigestToString(digest_str, sig.m_Digest);
     printf("path            : %s\n", sig.m_Path.Get());
+    printf("digest          : %s\n", digest_str);
+  }
+
+  printf("\nenvironment variable signatures:\n");
+  for (const DagEnvSignature& sig : data->m_EnvSignatures)
+  {
+    char digest_str[kDigestStringSize];
+    DigestToString(digest_str, sig.m_Digest);
+    printf("name            : %s\n", sig.m_Name.Get());
     printf("digest          : %s\n", digest_str);
   }
 
@@ -252,7 +262,7 @@ static void DumpDigestCache(const DigestCacheState* data)
     DigestToString(digest_str, r.m_ContentDigest);
     printf("  digest SHA1  : %s\n", digest_str);
     printf("  access time  : %s\n", FmtTime(r.m_AccessTime));
-    printf("  timestamp    : %s\n", FmtTime(r.m_Timestamp));
+    printf("  timestamp    : %s\n", FmtTime(r.m_Timestamp / 1000000000ull));
     printf("\n");
   }
 }
@@ -266,7 +276,11 @@ int main(int argc, char* argv[])
   MmapFileInit(&f);
   MmapFileMap(&f, fn);
 
-  if (MmapFileValid(&f))
+  if (MmapFileValid(&f) && !BinaryFileIsComplete(f.m_Address, f.m_Size))
+  {
+    fprintf(stderr, "%s: file is incomplete (cut short or damaged)\n", fn);
+  }
+  else if (MmapFileValid(&f))
   {
     const char* suffix = strrchr(fn, '.');
 

@@ -14,9 +14,6 @@ Build {
 	Passes = {
 		MyPass = { Name = "Test", BuildOrder = 1 },
 	},
-	EngineOptions = {
-		UseDagCaching = $use_caching,
-	},
 	Units = function()
 		UpperCaseFile {
 			Pass = "MyPass",

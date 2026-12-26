@@ -171,10 +171,38 @@ static int LuaTundraDigestGuid(lua_State* L)
   return 1;
 }
 
+// Registry key of the set of environment variable names read by Lua code.
+static const char s_AccessedEnvVarsKey[] = "tundra_accessed_env_vars";
+
+// All reads of the environment from Lua go through here, so that the DAG can
+// be regenerated when one of the variables changes. Variables that aren't set
+// are recorded too, as setting them later is also a change.
+static const char* GetEnvTracked(lua_State* L, const char* key)
+{
+  lua_getfield(L, LUA_REGISTRYINDEX, s_AccessedEnvVarsKey);
+  lua_pushboolean(L, 1);
+  lua_setfield(L, -2, key);
+  lua_pop(L, 1);
+  return getenv(key);
+}
+
+// Replaces the standard os.getenv.
+static int LuaOsGetEnv(lua_State* L)
+{
+  lua_pushstring(L, GetEnvTracked(L, luaL_checkstring(L, 1))); // pushes nil for NULL
+  return 1;
+}
+
+static int LuaGetAccessedEnvVars(lua_State* L)
+{
+  lua_getfield(L, LUA_REGISTRYINDEX, s_AccessedEnvVarsKey);
+  return 1;
+}
+
 static int LuaTundraGetEnv(lua_State *L)
 {
   const char* key    = luaL_checkstring(L, 1);
-  const char* result = getenv(key);
+  const char* result = GetEnvTracked(L, key);
 
   if (result)
   {
@@ -303,7 +331,8 @@ static int LuaStatFile(lua_State* L)
   lua_newtable(L);
   lua_pushinteger(L, (lua_Integer) info.m_Size);
   lua_setfield(L, -2, "size");
-  lua_pushinteger(L, (lua_Integer) info.m_Timestamp);
+  // Exposed to Lua in whole seconds, as before.
+  lua_pushinteger(L, (lua_Integer) (info.m_Timestamp / 1000000000ull));
   lua_setfield(L, -2, "timestamp");
   lua_pushboolean(L, info.IsDirectory());
   lua_setfield(L, -2, "isdirectory");
@@ -492,6 +521,7 @@ static const luaL_Reg s_LuaFunctions[] = {
   { "digest_guid",      LuaTundraDigestGuid },
   { "digest_guid_raw",  LuaTundraDigestGuidRaw },
   { "getenv",           LuaTundraGetEnv },
+  { "get_accessed_env_vars", LuaGetAccessedEnvVars },
   { "stat_file",        LuaStatFile },
   { "make_pathbuf",     LuaMakePathBuf },
   { "djb2_hash",        LuaDjb2Hash },
@@ -532,6 +562,14 @@ lua_State* CreateLuaState(MemAllocHeap* lua_heap, bool profile)
 
   // Expose standard Lua libraries.
   luaL_openlibs(L);
+
+  // Track environment variable reads.
+  lua_newtable(L);
+  lua_setfield(L, LUA_REGISTRYINDEX, s_AccessedEnvVarsKey);
+  lua_getglobal(L, "os");
+  lua_pushcfunction(L, LuaOsGetEnv);
+  lua_setfield(L, -2, "getenv");
+  lua_pop(L, 1);
 
   // Expose interpolation module
   LuaEnvNativeOpen(L);
