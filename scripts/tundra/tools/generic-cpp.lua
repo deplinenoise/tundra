@@ -6,8 +6,17 @@ local util     = require "tundra.util"
 local path     = require "tundra.path"
 local scanner  = require "tundra.scanner"
 local depgraph = require "tundra.depgraph"
+local native   = require "tundra.native"
 
 local scanner_cache = {}
+local case_insensitive = native.host_platform == "windows" or native.host_platform == "macosx"
+
+local function same_path(a, b)
+  if case_insensitive then
+    return a:lower() == b:lower()
+  end
+  return a == b
+end
 
 function get_cpp_scanner(env, fn)
   local paths = util.map(env:get_list("CPPPATH"), function (v) return env:interpolate(v) end)
@@ -25,9 +34,9 @@ local function generic_cpp_setup(env)
 
     local output_files = { object_fn }
 
-    -- pch_source is run through path.normalize() when it gets setup, so we need to normalize fn here too
+    -- pch_source is interpolated and normalized when it gets set up, so normalize fn here too
     local pch_source = env:get('_PCH_SOURCE', '')
-    local is_pch_source = path.normalize(fn) == pch_source
+    local is_pch_source = pch_source ~= '' and same_path(path.normalize(env:interpolate(fn)), pch_source)
     local implicit_inputs = nil
     
     if is_pch_source then
