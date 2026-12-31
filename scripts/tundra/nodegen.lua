@@ -40,6 +40,39 @@ end
 -- checks that need it are skipped.
 local known = nil
 
+-- Escape Lua pattern metacharacters in one component of a Config pattern,
+-- treating only '*' as a wildcard matching one or more identifier characters.
+local function escape_glob_part(part)
+  return (part:gsub("([%(%)%.%%%+%-%*%?%[%]%^%$])", "%%%1"):gsub("%%%*", "[%%w_]+"))
+end
+
+-- Split a Config pattern ("platform-toolset-variant-subvariant") into its
+-- dash-separated parts, rejecting empty patterns, empty parts (e.g. "a--b")
+-- and patterns with more than 4 parts. Returns parts array or (nil, reason).
+local function split_config_pattern(p)
+  if p == "" then
+    return nil, "pattern is empty"
+  end
+  local parts = {}
+  local start = 1
+  while true do
+    local dash = p:find("-", start, true)
+    local part = dash and p:sub(start, dash - 1) or p:sub(start)
+    if part == "" then
+      return nil, "pattern has an empty component"
+    end
+    parts[#parts + 1] = part
+    if #parts > 4 then
+      return nil, "pattern has more than 4 dash-separated parts"
+    end
+    if not dash then
+      break
+    end
+    start = dash + 1
+  end
+  return parts
+end
+
 -- Lua pattern matching a build id for a Config filter pattern such as
 -- "win*-*-debug".
 local pattern_cache = {}
@@ -47,16 +80,24 @@ local function get_cached_pattern(p)
   local v = pattern_cache[p]
   if not v then
     local comp = '[%w_]+'
-    local sub_pattern = p:gsub('*', '[%%w_]+')
-    local platform, tool, variant, subvariant = unitgen.match_build_id(sub_pattern, comp)
-    v = string.format('^%s%%-%s%%-%s%%-%s$', platform, tool, variant, subvariant)
+    local parts = split_config_pattern(p)
+    if parts then
+      local p1 = parts[1] and escape_glob_part(parts[1]) or comp
+      local p2 = parts[2] and escape_glob_part(parts[2]) or comp
+      local p3 = parts[3] and escape_glob_part(parts[3]) or comp
+      local p4 = parts[4] and escape_glob_part(parts[4]) or comp
+      v = string.format('^%s%%-%s%%-%s%%-%s$', p1, p2, p3, p4)
+    else
+      -- Invalid patterns never match any build id.
+      v = '^$'
+    end
     pattern_cache[p] = v
   end
   return v
 end
 
 local function part_matches_any(part, names)
-  local pat = '^' .. part:gsub('*', '[%%w_]+') .. '$'
+  local pat = '^' .. escape_glob_part(part) .. '$'
   for _, n in ipairs(names) do
     if n:match(pat) then
       return true
@@ -69,6 +110,10 @@ end
 -- description of why it can't.
 local pattern_problem_cache = {}
 local function config_pattern_problem(pattern)
+  local parts, syntax_err = split_config_pattern(pattern)
+  if not parts then
+    return syntax_err
+  end
   if not known then
     return nil
   end
@@ -101,7 +146,6 @@ local function config_pattern_problem(pattern)
       platforms[#platforms + 1] = p
       toolsets[#toolsets + 1] = t
     end
-    local parts = { unitgen.match_build_id(pattern, '*') }
     local kinds = {
       { "platform", platforms },
       { "toolset", toolsets },
@@ -109,9 +153,10 @@ local function config_pattern_problem(pattern)
       { "subvariant", known.SubVariants },
     }
     for i, kind in ipairs(kinds) do
-      if not part_matches_any(parts[i], kind[2]) then
+      local part = parts[i] or '*'
+      if not part_matches_any(part, kind[2]) then
         result = string.format("no configuration has the %s %q (known %ss: %s)",
-          kind[1], parts[i], kind[1], errors.list_names(util.make_lookup_table(kind[2])))
+          kind[1], part, kind[1], errors.list_names(util.make_lookup_table(kind[2])))
         break
       end
     end
@@ -720,7 +765,7 @@ function _nodegen:create_input_data(env)
 
   for name, detail in pairs(assert(self.Blueprint)) do
     local val = decl[name]
-    if val then
+    if val ~= nil then
       local xform = decl_transformers[detail.Type]
       data[name] = xform(self, name, detail, val, env, deps)
     end
@@ -1037,23 +1082,37 @@ function add_evaluator(name, meta_tbl, blueprint)
     }
   end
 
-  for key, val in pairs(blueprint) do
-    if type(val) ~= "table" then
-      errors.raise("%s: Blueprint entry '%s' must be a table such as { Type = \"string\" }, got %s",
-        name, tostring(key), errors.describe_value(val))
-    end
-    local type_ = val.Type
-    if not validators[type_] then
-      local types = {}
-      for t, _ in pairs(validators) do types[t] = true end
-      errors.raise("%s: Blueprint entry '%s' has unsupported Type %s (types: %s)",
-        name, tostring(key), errors.describe_value(type_), errors.list_names(types))
-    end
+  local function check_blueprint_entries(prefix, entries)
+    for key, val in pairs(entries) do
+      local entry_name = prefix and (prefix .. "." .. tostring(key)) or tostring(key)
+      if type(val) ~= "table" then
+        errors.raise("%s: Blueprint entry '%s' must be a table such as { Type = \"string\" }, got %s",
+          name, entry_name, errors.describe_value(val))
+      end
+      local type_ = val.Type
+      if not validators[type_] then
+        local types = {}
+        for t, _ in pairs(validators) do types[t] = true end
+        errors.raise("%s: Blueprint entry '%s' has unsupported Type %s (types: %s)",
+          name, entry_name, errors.describe_value(type_), errors.list_names(types))
+      end
 
-    if val.Type == "source_list" and not val.ExtensionKey then
-      errors.raise("%s: Blueprint entry '%s' is a source_list and must provide ExtensionKey", name, tostring(key))
+      if val.Type == "source_list" and not val.ExtensionKey then
+        errors.raise("%s: Blueprint entry '%s' is a source_list and must provide ExtensionKey", name, entry_name)
+      end
+
+      if val.Keys ~= nil then
+        if val.Type ~= "table" then
+          errors.raise("%s: Blueprint entry '%s' has Keys, which is only valid for Type = \"table\"", name, entry_name)
+        elseif type(val.Keys) ~= "table" then
+          errors.raise("%s: Blueprint entry '%s' Keys must be a table, got %s", name, entry_name, errors.describe_value(val.Keys))
+        end
+        check_blueprint_entries(entry_name, val.Keys)
+      end
     end
   end
+
+  check_blueprint_entries(nil, blueprint)
 
   -- Record blueprint for use when validating user constructs.
   meta_tbl.Keyword = name

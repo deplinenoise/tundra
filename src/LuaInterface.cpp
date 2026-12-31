@@ -583,6 +583,9 @@ lua_State* CreateLuaState(MemAllocHeap* lua_heap, bool profile)
   luaL_register(L, "tundra.native", s_LuaFunctions);
   lua_pushstring(L, TUNDRA_PLATFORM_STRING);
   lua_setfield(L, -2, "host_platform");
+  const char* lua_tb = getenv("TUNDRA_LUA_TRACEBACK");
+  lua_pushboolean(L, lua_tb && lua_tb[0] != '\0');
+  lua_setfield(L, -2, "show_lua_traceback");
 
   // setup package.path
   {

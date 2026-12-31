@@ -334,8 +334,10 @@ local function save_signatures(w, accessed_lua_files)
   w:end_array()
 
   -- Names only: the driver computes the digests of the values.
+  local accessed_env_vars = util.table_keys(native.get_accessed_env_vars())
+  table.sort(accessed_env_vars)
   w:begin_array("EnvSignatures")
-  for _, name in ipairs(util.table_keys(native.get_accessed_env_vars())) do
+  for _, name in ipairs(accessed_env_vars) do
     w:write_string(name)
   end
   w:end_array()

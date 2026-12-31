@@ -2,19 +2,14 @@
 
 module(..., package.seeall)
 
-local util     = require "tundra.util"
-local nodegen  = require "tundra.nodegen"
-local path     = require "tundra.path"
-local depgraph = require "tundra.depgraph"
+local util      = require "tundra.util"
+local nodegen   = require "tundra.nodegen"
+local buildfile = require "tundra.buildfile"
+local path      = require "tundra.path"
+local depgraph  = require "tundra.depgraph"
 
 local _native_mt = nodegen.create_eval_subclass {
-  DeclToEnvMappings = {
-    Libs = "LIBS",
-    Defines = "CPPDEFS",
-    Includes = "CPPPATH",
-    Frameworks = "FRAMEWORKS",
-    LibPaths = "LIBPATH",
-  },
+  DeclToEnvMappings = buildfile.native_env_shortcuts,
 }
 
 local _object_mt = nodegen.create_eval_subclass({

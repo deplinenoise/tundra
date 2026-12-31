@@ -15,23 +15,30 @@ namespace t2
 struct BufferedWriter
 {
   size_t m_Used;
-  char m_Buffer[8192];
-  FILE* m_File;
+  char   m_Buffer[8192];
+  FILE*  m_File;
+  bool   m_Error;
 };
 
 static void BufferedWriterInit(BufferedWriter* w, FILE* f)
 {
-  w->m_Used = 0;
-  w->m_File = f;
+  w->m_Used  = 0;
+  w->m_File  = f;
+  w->m_Error = false;
 }
 
 static void BufferedWriterFlush(BufferedWriter* w)
 {
   size_t remain = w->m_Used;
   const char* src = w->m_Buffer;
-  while (remain)
+  while (remain && !w->m_Error)
   {
     size_t count = fwrite(src, 1, remain, w->m_File);
+    if (0 == count)
+    {
+      w->m_Error = true;
+      break;
+    }
     src += count;
     remain -= count;
   }
@@ -88,6 +95,23 @@ static int LuaJsonWriterNew(lua_State* L)
   }
 }
 
+static int LuaJsonClose(lua_State* L)
+{
+  LuaJsonWriter* self = (LuaJsonWriter*) luaL_checkudata(L, 1, "tundra_jsonw");
+  if (FILE* f = self->m_Writer.m_File)
+  {
+    BufferedWriterFlush(&self->m_Writer);
+    self->m_Writer.m_File = nullptr;
+    bool failed = self->m_Writer.m_Error || 0 != fflush(f) || ferror(f);
+    if (0 != fclose(f))
+      failed = true;
+    if (failed)
+      return luaL_error(L, "failed to write JSON output");
+  }
+
+  return 0;
+}
+
 static int LuaJsonGc(lua_State* L)
 {
   LuaJsonWriter* self = (LuaJsonWriter*) luaL_checkudata(L, 1, "tundra_jsonw");
@@ -105,21 +129,32 @@ static char s_EscapeTable[256] = { 0 };
 
 static void WriteEscapedString(BufferedWriter* w, const char* str, size_t len)
 {
+  static const char kHexDigits[] = "0123456789abcdef";
+
   BufferedWriterAppend(w, '"');
 
   for (size_t i = 0; i < len; ++i)
   {
-    char ch = str[i];
-    char escape_code = s_EscapeTable[(uint8_t) ch];
+    uint8_t ch = (uint8_t) str[i];
+    char escape_code = s_EscapeTable[ch];
 
     if (escape_code)
     {
       BufferedWriterAppend(w, '\\');
       BufferedWriterAppend(w, escape_code);
     }
+    else if (ch < 0x20)
+    {
+      BufferedWriterAppend(w, '\\');
+      BufferedWriterAppend(w, 'u');
+      BufferedWriterAppend(w, '0');
+      BufferedWriterAppend(w, '0');
+      BufferedWriterAppend(w, kHexDigits[ch >> 4]);
+      BufferedWriterAppend(w, kHexDigits[ch & 0x0f]);
+    }
     else
     {
-      BufferedWriterAppend(w, ch);
+      BufferedWriterAppend(w, (char) ch);
     }
   }
 
@@ -232,7 +267,7 @@ void LuaJsonNativeOpen(lua_State* L)
     { "end_object",                 LuaJsonEndObject },
     { "begin_array",                LuaJsonBeginArray },
     { "end_array",                  LuaJsonEndArray },
-    { "close",                      LuaJsonGc },
+    { "close",                      LuaJsonClose },
     { "__gc",                       LuaJsonGc },
     { nullptr,                      nullptr }
   };
@@ -246,10 +281,10 @@ void LuaJsonNativeOpen(lua_State* L)
   luaL_register(L, nullptr, meta_table);
   lua_pop(L, 1);
 
+  s_EscapeTable[uint32_t('\b')] = 'b';
   s_EscapeTable[uint32_t('\n')] = 'n';
   s_EscapeTable[uint32_t('\r')] = 'r';
   s_EscapeTable[uint32_t('\t')] = 't';
-  s_EscapeTable[uint32_t('\v')] = 'v';
   s_EscapeTable[uint32_t('\f')] = 'f';
   s_EscapeTable[uint32_t('\\')] = '\\';
   s_EscapeTable[uint32_t('"')] = '"';

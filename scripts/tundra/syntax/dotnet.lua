@@ -1,14 +1,12 @@
 module(..., package.seeall)
 
-local util     = require "tundra.util"
-local nodegen  = require "tundra.nodegen"
-local depgraph = require "tundra.depgraph"
+local util      = require "tundra.util"
+local nodegen   = require "tundra.nodegen"
+local buildfile = require "tundra.buildfile"
+local depgraph  = require "tundra.depgraph"
 
 local _csbase_mt = nodegen.create_eval_subclass {
-  DeclToEnvMappings = {
-    References = "CSLIBS",
-    RefPaths = "CSLIBPATH",
-  },
+  DeclToEnvMappings = buildfile.dotnet_env_shortcuts,
 }
 
 local _csexe_mt = nodegen.create_eval_subclass({

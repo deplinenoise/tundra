@@ -13,6 +13,8 @@ local values = table.concat({
 	native.getenv("T2_TEST_NATIVE", "unset"),
 	pcall(native.getenv, "T2_TEST_CAUGHT") and "set" or "unset",
 	os.getenv("$non_ascii_var") or "unset",
+	os.getenv("T2_TEST_\\v") or "unset",
+	os.getenv("T2_TEST_\\b") or "unset",
 }, "/")
 
 Build {
@@ -66,39 +68,40 @@ deftest {
 	name => "Environment variable changes",
 	procs => [
 		"os.getenv" => in_sandbox(sub {
-			build_with {}, "unset/unset/unset/unset", undef;
-			build_with { T2_TEST_OS => "a" }, "a/unset/unset/unset", "T2_TEST_OS";
-			build_with { T2_TEST_OS => "b" }, "b/unset/unset/unset", "T2_TEST_OS";
-			build_with { T2_TEST_OS => "b" }, "b/unset/unset/unset", undef;
-			build_with {}, "unset/unset/unset/unset", "T2_TEST_OS";
+			build_with {}, "unset/unset/unset/unset/unset/unset", undef;
+			build_with { T2_TEST_OS => "a" }, "a/unset/unset/unset/unset/unset", "T2_TEST_OS";
+			build_with { T2_TEST_OS => "b" }, "b/unset/unset/unset/unset/unset", "T2_TEST_OS";
+			build_with { T2_TEST_OS => "b" }, "b/unset/unset/unset/unset/unset", undef;
+			build_with {}, "unset/unset/unset/unset/unset/unset", "T2_TEST_OS";
 		}),
 		"native.getenv" => in_sandbox(sub {
-			build_with { T2_TEST_NATIVE => "a" }, "unset/a/unset/unset", undef;
-			build_with { T2_TEST_NATIVE => "b" }, "unset/b/unset/unset", "T2_TEST_NATIVE";
-			build_with {}, "unset/unset/unset/unset", "T2_TEST_NATIVE";
-			build_with { T2_TEST_CAUGHT => "a" }, "unset/unset/set/unset", "T2_TEST_CAUGHT";
+			build_with { T2_TEST_NATIVE => "a" }, "unset/a/unset/unset/unset/unset", undef;
+			build_with { T2_TEST_NATIVE => "b" }, "unset/b/unset/unset/unset/unset", "T2_TEST_NATIVE";
+			build_with {}, "unset/unset/unset/unset/unset/unset", "T2_TEST_NATIVE";
+			build_with { T2_TEST_CAUGHT => "a" }, "unset/unset/set/unset/unset/unset", "T2_TEST_CAUGHT";
 		}),
 		"Empty is not the same as unset" => in_sandbox(sub {
-			build_with {}, "unset/unset/unset/unset", undef;
-			build_with { T2_TEST_OS => "" }, "/unset/unset/unset", "T2_TEST_OS";
-			build_with {}, "unset/unset/unset/unset", "T2_TEST_OS";
+			build_with {}, "unset/unset/unset/unset/unset/unset", undef;
+			build_with { T2_TEST_OS => "" }, "/unset/unset/unset/unset/unset", "T2_TEST_OS";
+			build_with {}, "unset/unset/unset/unset/unset/unset", "T2_TEST_OS";
 		}),
 		# Only reads the variable: some shells (dash) drop variables with such
 		# names, so a value might not get through to the build script.
-		"Non-ASCII variable name" => in_sandbox(sub {
-			build_with {}, "unset/unset/unset/unset", undef;
-			build_with {}, "unset/unset/unset/unset", undef;
+		"Non-ASCII and control-character variable names" => in_sandbox(sub {
+			build_with {}, "unset/unset/unset/unset/unset/unset", undef;
+			build_with {}, "unset/unset/unset/unset/unset/unset", undef;
 		}),
 		"Variables that aren't read don't matter" => in_sandbox(sub {
-			build_with {}, "unset/unset/unset/unset", undef;
-			build_with { T2_TEST_UNRELATED => "a" }, "unset/unset/unset/unset", undef;
+			build_with {}, "unset/unset/unset/unset/unset/unset", undef;
+			build_with { T2_TEST_UNRELATED => "a" }, "unset/unset/unset/unset/unset/unset", undef;
 		}),
-		# With -D, tundra sets TUNDRA_LUA_TRACEBACK for the DAG generator, which
-		# reads it. That must not make the DAG look out of date.
+		# With -D, tundra sets TUNDRA_LUA_TRACEBACK for the DAG generator, and
+		# users can set it in their own shell too. Neither should force a DAG rebuild.
 		"Variables set by tundra itself don't matter" => in_sandbox(sub {
-			build_with {}, "unset/unset/unset/unset", undef, '-D';
-			build_with {}, "unset/unset/unset/unset", undef, '-D';
-			build_with {}, "unset/unset/unset/unset", undef;
+			build_with {}, "unset/unset/unset/unset/unset/unset", undef, '-D';
+			build_with {}, "unset/unset/unset/unset/unset/unset", undef, '-D';
+			build_with {}, "unset/unset/unset/unset/unset/unset", undef;
+			build_with { TUNDRA_LUA_TRACEBACK => "1" }, "unset/unset/unset/unset/unset/unset", undef;
 		}),
 	],
 };
