@@ -247,7 +247,10 @@ static const char* FmtTime(uint64_t t)
 {
   time_t tt = (time_t) t;
   static char time_buf[128];
-  strftime(time_buf, sizeof time_buf, "%F %H:%M:%S", localtime(&tt));
+  struct tm* lt = localtime(&tt);
+  if (!lt)
+    return "(invalid time)";
+  strftime(time_buf, sizeof time_buf, "%Y-%m-%d %H:%M:%S", lt);
   return time_buf;
 }
 
@@ -267,6 +270,35 @@ static void DumpDigestCache(const DigestCacheState* data)
   }
 }
 
+template <typename FrozenType>
+static bool InspectFrozen(const char* fn, const MemoryMappedFile& f, void (*dump)(const FrozenType*))
+{
+  if (f.m_Size < sizeof(FrozenType))
+  {
+    fprintf(stderr, "%s: file is too small (%llu bytes, need at least %llu)\n",
+        fn, (unsigned long long) f.m_Size, (unsigned long long) sizeof(FrozenType));
+    return false;
+  }
+
+  const FrozenType* data = (const FrozenType*) f.m_Address;
+  if (data->m_MagicNumber != FrozenType::MagicNumber)
+  {
+    fprintf(stderr, "%s: bad magic number (0x%08x, current is 0x%08x)\n",
+        fn, data->m_MagicNumber, FrozenType::MagicNumber);
+    return false;
+  }
+
+  if (f.m_Size < sizeof(FrozenType) + sizeof(BinaryFileTrailer) ||
+      !BinaryFileIsComplete(f.m_Address, f.m_Size))
+  {
+    fprintf(stderr, "%s: file is incomplete (cut short or damaged)\n", fn);
+    return false;
+  }
+
+  dump(data);
+  return true;
+}
+
 int main(int argc, char* argv[])
 {
   MemoryMappedFile f;
@@ -276,61 +308,26 @@ int main(int argc, char* argv[])
   MmapFileInit(&f);
   MmapFileMap(&f, fn);
 
-  if (MmapFileValid(&f) && !BinaryFileIsComplete(f.m_Address, f.m_Size))
-  {
-    fprintf(stderr, "%s: file is incomplete (cut short or damaged)\n", fn);
-  }
-  else if (MmapFileValid(&f))
+  bool ok = false;
+  if (MmapFileValid(&f))
   {
     const char* suffix = strrchr(fn, '.');
 
-    if (0 == strcmp(suffix, ".dag"))
+    if (suffix && 0 == strcmp(suffix, ".dag"))
     {
-      const DagData* data = (const DagData*) f.m_Address;
-      if (data->m_MagicNumber == DagData::MagicNumber)
-      {
-        DumpDag(data);
-      }
-      else
-      {
-        fprintf(stderr, "%s: bad magic number\n", fn);
-      }
+      ok = InspectFrozen<DagData>(fn, f, DumpDag);
     }
-    else if (0 == strcmp(suffix, ".state"))
+    else if (suffix && 0 == strcmp(suffix, ".state"))
     {
-      const StateData* data = (const StateData*) f.m_Address;
-      if (data->m_MagicNumber == StateData::MagicNumber)
-      {
-        DumpState(data);
-      }
-      else
-      {
-        fprintf(stderr, "%s: bad magic number\n", fn);
-      }
+      ok = InspectFrozen<StateData>(fn, f, DumpState);
     }
-    else if (0 == strcmp(suffix, ".scancache"))
+    else if (suffix && 0 == strcmp(suffix, ".scancache"))
     {
-      const ScanData* data = (const ScanData*) f.m_Address;
-      if (data->m_MagicNumber == ScanData::MagicNumber)
-      {
-        DumpScanCache(data);
-      }
-      else
-      {
-        fprintf(stderr, "%s: bad magic number\n", fn);
-      }
+      ok = InspectFrozen<ScanData>(fn, f, DumpScanCache);
     }
-    else if (0 == strcmp(suffix, ".digestcache"))
+    else if (suffix && 0 == strcmp(suffix, ".digestcache"))
     {
-      const DigestCacheState* data = (const DigestCacheState*) f.m_Address;
-      if (data->m_MagicNumber == DigestCacheState::MagicNumber)
-      {
-        DumpDigestCache(data);
-      }
-      else
-      {
-        fprintf(stderr, "%s: bad magic number\n", fn);
-      }
+      ok = InspectFrozen<DigestCacheState>(fn, f, DumpDigestCache);
     }
     else
     {
@@ -343,5 +340,5 @@ int main(int argc, char* argv[])
   }
 
   MmapFileUnmap(&f);
-  return 0;
+  return ok ? 0 : 1;
 }

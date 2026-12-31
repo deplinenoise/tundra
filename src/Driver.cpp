@@ -117,7 +117,8 @@ static bool LoadFrozenData(const char* fn, MemoryMappedFile* result, const Froze
     // Reject files that were cut short (e.g. an interrupted write or a full
     // disk) - their header can look valid while the data it points to is
     // missing. See BinaryFileTrailer.
-    if (!BinaryFileIsComplete(mapping.m_Address, mapping.m_Size))
+    if (mapping.m_Size < sizeof(FrozenType) + sizeof(BinaryFileTrailer) ||
+        !BinaryFileIsComplete(mapping.m_Address, mapping.m_Size))
     {
       Log(kWarning, "%s: file is incomplete; ignoring it", fn);
       goto error;
@@ -815,13 +816,10 @@ bool DriverSaveScanCache(Driver* self)
   // Unmap the file so we can overwrite it (on Windows.)
   MmapFileDestroy(&self->m_ScanFile);
 
-  if (success)
-  {
-    success = RenameFile(self->m_DagData->m_ScanCacheFileNameTmp, self->m_DagData->m_ScanCacheFileName);
-  }
-  else
+  if (success && !RenameFile(self->m_DagData->m_ScanCacheFileNameTmp, self->m_DagData->m_ScanCacheFileName))
   {
     remove(self->m_DagData->m_ScanCacheFileNameTmp);
+    success = false;
   }
 
   return success;
@@ -1008,14 +1006,10 @@ bool DriverSaveBuildState(Driver* self)
 
   bool success = BinaryWriterFlush(&writer, self->m_DagData->m_StateFileNameTmp);
 
-  if (success)
-  {
-    // Commit atomically with a file rename.
-    success = RenameFile(self->m_DagData->m_StateFileNameTmp, self->m_DagData->m_StateFileName);
-  }
-  else
+  if (success && !RenameFile(self->m_DagData->m_StateFileNameTmp, self->m_DagData->m_StateFileName))
   {
     remove(self->m_DagData->m_StateFileNameTmp);
+    success = false;
   }
 
   BinaryWriterDestroy(&writer);

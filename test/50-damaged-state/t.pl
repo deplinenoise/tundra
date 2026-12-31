@@ -141,12 +141,98 @@ my $old_version = sub {
 	return (undef, "incomplete");
 };
 
+use File::Basename qw(dirname);
+
+sub test_inspect_validation() {
+	my $exe_suffix = $TundraTest::tundra_path =~ /(\.exe)$/i ? $1 : '';
+	my $dir = dirname($TundraTest::tundra_path);
+	my $inspect_path = ($dir eq '.' && $TundraTest::tundra_path !~ m{[/\\]})
+		? "t2-inspect$exe_suffix"
+		: File::Spec->catfile($dir, "t2-inspect$exe_suffix");
+	fail "t2-inspect not found at $inspect_path" if $inspect_path =~ m{[/\\]} && !-x $inspect_path;
+
+	my $files = {
+		"tundra.lua" => $build_file,
+		"header.h" => "/* scanned for includes */\n",
+		"test.input" => input_text("first"),
+	};
+
+	with_sandbox($files, sub {
+		run_tundra_output();
+		my $dag = File::Spec->catfile($TundraTest::testdir, '.tundra2.dag');
+		my $scan = File::Spec->catfile($TundraTest::testdir, '.tundra2.scancache');
+
+		# Valid DAG succeeds.
+		my $out = `$inspect_path $dag 2>&1`;
+		fail "t2-inspect failed on valid DAG ($?):\n$out" unless 0 == $?;
+
+		# Truncated current-version DAG fails and reports incomplete.
+		my $trunc = "$dag.trunc.dag";
+		open(my $in, '<:raw', $dag) or fail "open: $!";
+		read($in, my $bytes, int((-s $dag) / 2));
+		close($in);
+		open(my $of, '>:raw', $trunc) or fail "open: $!";
+		print $of $bytes;
+		close($of);
+		$out = `$inspect_path $trunc 2>&1`;
+		fail "t2-inspect should fail on truncated DAG" if 0 == $?;
+		fail "expected 'incomplete' in t2-inspect output:\n$out" unless index($out, "incomplete") >= 0;
+
+		# Old-version DAG (bad magic, no trailer) reports bad magic, not incomplete.
+		my $old = "$dag.old.dag";
+		open($of, '>:raw', $old) or fail "open: $!";
+		print $of pack('V', 0xdeadbeef) . ("\x00" x 256);
+		close($of);
+		$out = `$inspect_path $old 2>&1`;
+		fail "t2-inspect should fail on old-version DAG" if 0 == $?;
+		fail "expected 'bad magic number' in t2-inspect output:\n$out" unless index($out, "bad magic number") >= 0;
+		fail "didn't expect 'incomplete' for old-version DAG:\n$out" if index($out, "incomplete") >= 0;
+
+		# Tiny 16-byte file with valid trailer fails with 'too small'.
+		my $tiny = "$dag.tiny.dag";
+		open($of, '>:raw', $tiny) or fail "open: $!";
+		print $of pack('VVQ<', 0x74326e64, 0, 16);
+		close($of);
+		$out = `$inspect_path $tiny 2>&1`;
+		fail "t2-inspect should fail on tiny DAG" if 0 == $?;
+		fail "expected 'too small' in t2-inspect output:\n$out" unless index($out, "too small") >= 0;
+
+		# Header/trailer overlap: 20-byte scancache with valid ScanData magic (4 bytes)
+		# followed immediately by a valid 16-byte trailer must be rejected as incomplete.
+		open($in, '<:raw', $scan) or fail "open: $!";
+		read($in, my $scan_magic, 4) == 4 or fail "read: $!";
+		close($in);
+		my $overlap = "$scan.overlap.scancache";
+		open($of, '>:raw', $overlap) or fail "open: $!";
+		print $of $scan_magic . pack('VVQ<', 0x74326e64, 0, 20);
+		close($of);
+		$out = `$inspect_path $overlap 2>&1`;
+		fail "t2-inspect should fail on overlapping header/trailer scancache" if 0 == $?;
+		fail "expected 'incomplete' for overlapping header/trailer:\n$out" unless index($out, "incomplete") >= 0;
+
+		# File with no '.' in name reports unknown file type without crashing.
+		my $nodot = File::Spec->catfile($TundraTest::testdir, 'nodotfile');
+		open($of, '>:raw', $nodot) or fail "open: $!";
+		print $of "hello";
+		close($of);
+		$out = `$inspect_path $nodot 2>&1`;
+		fail "t2-inspect should fail on file without suffix" if 0 == $?;
+		fail "expected 'unknown file type' in t2-inspect output:\n$out" unless index($out, "unknown file type") >= 0;
+
+		# Missing file fails with non-zero status.
+		my $missing = File::Spec->catfile($TundraTest::testdir, 'no-such-file.dag');
+		$out = `$inspect_path $missing 2>&1`;
+		fail "t2-inspect should fail on missing file" if 0 == $?;
+	});
+}
+
 my @procs;
 foreach my $fn ('.tundra2.dag', '.tundra2.state', '.tundra2.scancache', '.tundra2.digestcache') {
 	push @procs, "Empty $fn" => sub { damage_and_rebuild($fn, $make_empty); };
 	push @procs, "Truncated $fn" => sub { damage_and_rebuild($fn, $truncate); };
 	push @procs, "Old-version $fn" => sub { damage_and_rebuild($fn, $old_version); };
 }
+push @procs, "t2-inspect validates header, magic and trailer" => \&test_inspect_validation;
 
 deftest {
 	name => "Damaged state files",

@@ -55,15 +55,22 @@ void MmapFileMap(MemoryMappedFile* self, const char *fn)
   if (stbuf.st_size <= 0)
     goto error;
 
+  // A 32-bit process with 64-bit off_t can't map a file bigger than its address space.
+  if (uint64_t(stbuf.st_size) > uint64_t(SIZE_MAX))
   {
-    void* address = mmap(NULL, stbuf.st_size, PROT_READ, MAP_FILE|MAP_PRIVATE, fd, 0);
+    Log(kWarning, "%s: file too big to map", fn);
+    goto error;
+  }
+
+  {
+    void* address = mmap(NULL, (size_t) stbuf.st_size, PROT_READ, MAP_FILE|MAP_PRIVATE, fd, 0);
 
     // mmap() signals failure with MAP_FAILED, not NULL.
     if (MAP_FAILED == address || nullptr == address)
       goto error;
 
     self->m_Address    = address;
-    self->m_Size       = stbuf.st_size;
+    self->m_Size       = (size_t) stbuf.st_size;
     self->m_SysData[0] = fd;
     return;
   }
@@ -93,17 +100,21 @@ void MmapFileUnmap(MemoryMappedFile* self)
 #endif
 
 #if defined(TUNDRA_WIN32)
-static uint64_t GetFileSize64(HANDLE h)
+static bool GetFileSize64(HANDLE h, uint64_t* out_size)
 {
-  DWORD size_hi;
-  DWORD size_lo = GetFileSize(h, &size_hi);
-  return uint64_t(size_hi) << 32 | size_lo;
+  LARGE_INTEGER size;
+  if (!GetFileSizeEx(h, &size) || size.QuadPart < 0)
+    return false;
+  *out_size = uint64_t(size.QuadPart);
+  return true;
 }
 
 // Attempt to mmap a file for read-only access.
 void MmapFileMap(MemoryMappedFile* self, const char *fn)
 {
   TimingScope timing_scope(&g_Stats.m_MmapCalls, &g_Stats.m_MmapTimeCycles);
+
+  MmapFileUnmap(self);
 
   const DWORD desired_access       = GENERIC_READ;
   const DWORD share_mode           = FILE_SHARE_READ;
@@ -117,7 +128,13 @@ void MmapFileMap(MemoryMappedFile* self, const char *fn)
     return;
   }
 
-  const uint64_t file_size = GetFileSize64(file);
+  uint64_t file_size = 0;
+  if (!GetFileSize64(file, &file_size))
+  {
+    Log(kError, "GetFileSizeEx() failed: %u", GetLastError());
+    CloseHandle(file);
+    return;
+  }
 
   // Empty files can't be mapped (CreateFileMapping() fails with
   // ERROR_FILE_INVALID). Treat them as unmappable without reporting an error,
@@ -165,10 +182,10 @@ void MmapFileMap(MemoryMappedFile* self, const char *fn)
 // Unmap an mmaped file from RAM.
 void MmapFileUnmap(MemoryMappedFile* self)
 {
-  TimingScope timing_scope(&g_Stats.m_MmapCalls, &g_Stats.m_MmapTimeCycles);
-
   if (self->m_Address)
   {
+    TimingScope timing_scope(&g_Stats.m_MunmapCalls, &g_Stats.m_MunmapTimeCycles);
+
     if (!UnmapViewOfFile(self->m_Address))
     {
       CroakErrno("UnMapViewOfFile() failed");
