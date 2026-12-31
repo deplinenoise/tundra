@@ -7,6 +7,7 @@ local nodegen   = require "tundra.nodegen"
 local buildfile = require "tundra.buildfile"
 local path      = require "tundra.path"
 local depgraph  = require "tundra.depgraph"
+local errors    = require "tundra.errors"
 
 local _native_mt = nodegen.create_eval_subclass {
   DeclToEnvMappings = buildfile.native_env_shortcuts,
@@ -61,17 +62,20 @@ local _extlib_mt = nodegen.create_eval_subclass({
   Label = "",
 }, _native_mt)
 
-local cpp_exts = util.make_lookup_table { ".cpp", ".cc", ".cxx", ".C" }
-
 local _is_native_mt = util.make_lookup_table { _object_mt, _program_mt, _staticlib_mt, _shlib_mt, _extlib_mt, _objgroup_mt }
 
--- sources can be a mix of raw strings like {"file1.cpp", "file2.cpp"}
--- or files with filters like {{"file1.cpp", "file2.cpp"; Config = "..."}}
-local function is_file_in_sources(sources, fn)
-  for k,v in pairs(sources) do
-    if type(v) == 'table' then
-      return util.array_contains(v, fn)
-    elseif v == fn then
+local function node_produces(node, fn)
+  for _, out in util.nil_ipairs(node.outputs) do
+    if out == fn then
+      return true
+    end
+  end
+  return false
+end
+
+local function is_cxx_extension(env, ext)
+  for _, cxx_ext in ipairs(env:get_list("CXXEXTS", {})) do
+    if ext == cxx_ext or ext == ("." .. cxx_ext) then
       return true
     end
   end
@@ -99,23 +103,24 @@ function _native_mt:customize_env(env, raw_data)
   if pch and env:get('_PCH_SUPPORTED', '0') ~= '0' then
     assert(pch.Header)
     if not nodegen.resolve_pass(pch.Pass) then
-      croak("%s: PrecompiledHeader requires a valid Pass", raw_data.Name)
+      errors.raise_at(self.DeclSite, "%s %q: PrecompiledHeader requires a valid Pass", self.Keyword, raw_data.Name)
     end
     local pch_dir = "$(OBJECTDIR)/__" .. raw_data.Name
+    local pch_source = path.normalize(env:interpolate(pch.Source))
+    if pch_source == '' then
+      errors.raise_at(self.DeclSite, "%s %q: PrecompiledHeader.Source %q is empty",
+        self.Keyword, raw_data.Name, pch.Source)
+    end
     env:set('_PCH_HEADER', pch.Header)
     env:set('_PCH_FILE', pch_dir .. '/' .. pch.Header .. '$(_PCH_SUFFIX)')
     env:set('_PCH_INCLUDE_PATH', path.join(pch_dir, pch.Header))
     env:set('_USE_PCH', '$(_USE_PCH_OPT)')
-    env:set('_PCH_SOURCE', path.normalize(pch.Source))
+    env:set('_PCH_SOURCE', pch_source)
     env:set('_PCH_PASS', pch.Pass)
-    if cpp_exts[path.get_extension(pch.Source)] then
+    if is_cxx_extension(env, path.get_extension(pch_source)) then
       env:set('PCHCOMPILE', '$(PCHCOMPILE_CXX)')
     else
       env:set('PCHCOMPILE', '$(PCHCOMPILE_CC)')
-    end
-    local pch_source = path.remove_prefix(raw_data.SourceDir or '', pch.Source)
-    if not is_file_in_sources(raw_data.Sources, pch_source) then
-      raw_data.Sources[#raw_data.Sources + 1] = pch_source
     end
   end
 
@@ -175,7 +180,10 @@ function _native_mt:create_dag(env, data, input_deps)
 
       local node = dep:get_dag(env:get_parent())
       my_extra_deps[#my_extra_deps + 1] = node
-      if not sources then sources = {} end
+      if not sources then
+        sources = {}
+        data.Sources = sources
+      end
       for _, dep in util.nil_ipairs(node.deps) do
         my_extra_deps[#my_extra_deps + 1] = dep
         dep:insert_output_files(sources, objsuffix)
@@ -214,6 +222,37 @@ function _native_mt:create_dag(env, data, input_deps)
       that we can safely put them off.
 
       ]]--
+    end
+  end
+
+  -- Compile the precompiled header if it wasn't already compiled as part of Sources.
+  local pch_source = env:get('_PCH_SOURCE', '')
+  if pch_source ~= '' then
+    local pch_file = path.normalize(env:interpolate('$(_PCH_FILE)'))
+    local has_pch = false
+    for _, dep in util.nil_ipairs(input_deps) do
+      if node_produces(dep, pch_file) then
+        has_pch = true
+        break
+      end
+    end
+    if not has_pch then
+      local make = env:get_implicit_make_fn(pch_source)
+      if not make then
+        errors.raise_at(self.DeclSite, "%s %q: PrecompiledHeader.Source %q has no registered compiler",
+          self.Keyword, self.Decl.Name, pch_source)
+      end
+      local pch_node = make(env, data.Pass, pch_source)
+      if not node_produces(pch_node, pch_file) then
+        errors.raise_at(self.DeclSite, "%s %q: PrecompiledHeader.Source %q did not produce precompiled header %q",
+          self.Keyword, self.Decl.Name, pch_source, pch_file)
+      end
+      my_extra_deps[#my_extra_deps + 1] = pch_node
+      if not sources then
+        sources = {}
+        data.Sources = sources
+      end
+      pch_node:insert_output_files(sources, env:get_list("NATIVE_SUFFIXES"))
     end
   end
 
