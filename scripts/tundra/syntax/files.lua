@@ -40,7 +40,7 @@ def_copy_rule('HardLinkFileInvariant', '$(_HARDLINK_FILE)', true)
 function hardlink_file(env, src, dst, pass, deps)
   return depgraph.make_node {
     Env = env,
-    Annotation = "HardLink $(<)",
+    Label = "HardLink $(<)",
     Action = "$(_HARDLINK_FILE)",
     InputFiles = { src },
     OutputFiles = { dst },
@@ -52,7 +52,7 @@ end
 function copy_file(env, src, dst, pass, deps)
   return depgraph.make_node {
     Env = env,
-    Annotation = "CopyFile $(<)",
+    Label = "CopyFile $(<)",
     Action = "$(_COPY_FILE)",
     InputFiles = { src },
     OutputFiles = { dst },
