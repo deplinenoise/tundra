@@ -5,20 +5,10 @@
 #include <stdlib.h>
 #include <stdio.h>
 
-#if defined(TUNDRA_WIN32_MINGW)
-// mingw's sys/stat.h is broken and doesn't wrap structs in the extern "C" block
-extern "C" {
-#endif
-
-#include <sys/stat.h>
-
-#if defined(TUNDRA_WIN32_MINGW)
-}
-#endif
-
 #include <errno.h>
 
 #if defined(TUNDRA_UNIX)
+#include <sys/stat.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <dirent.h>
@@ -33,11 +23,14 @@ namespace t2
 // Convert a FILETIME (100ns ticks since 1601-01-01) to nanoseconds since the Unix epoch.
 static uint64_t FileTimeToNanos(const FILETIME& ft)
 {
-  static const uint64_t kEpochDiff = 0x019DB1DED53E8000LL; // 116444736000000000 100ns ticks
+  static const uint64_t kEpochDiff = 0x019DB1DED53E8000ULL; // 116444736000000000 100ns ticks
   uint64_t ticks = uint64_t(ft.dwHighDateTime) << 32 | ft.dwLowDateTime;
   if (ticks < kEpochDiff)
     return 0;
-  return (ticks - kEpochDiff) * 100;
+  uint64_t since_epoch = ticks - kEpochDiff;
+  if (since_epoch > UINT64_MAX / 100)
+    return UINT64_MAX;
+  return since_epoch * 100;
 }
 #endif
 
@@ -65,7 +58,7 @@ FileInfo GetFileInfo(const char* path)
 #endif
 
     result.m_Flags     = flags;
-    result.m_Timestamp = uint64_t(mtime.tv_sec) * 1000000000ull + uint64_t(mtime.tv_nsec);
+    result.m_Timestamp = mtime.tv_sec < 0 ? 0 : uint64_t(mtime.tv_sec) * 1000000000ull + uint64_t(mtime.tv_nsec);
     result.m_Size      = stbuf.st_size;
   }
   else
@@ -78,16 +71,58 @@ FileInfo GetFileInfo(const char* path)
   WIN32_FILE_ATTRIBUTE_DATA data;
   if (GetFileAttributesExA(path, GetFileExInfoStandard, &data))
   {
+    DWORD attrs = data.dwFileAttributes;
+    FILETIME mtime = data.ftLastWriteTime;
+    uint64_t size = uint64_t(data.nFileSizeHigh) << 32 | data.nFileSizeLow;
+
+    // GetFileAttributesExA reports metadata of the symlink/reparse point itself,
+    // not its target. Follow reparse points so Windows matches Unix stat().
+    if (FILE_ATTRIBUTE_REPARSE_POINT & attrs)
+    {
+      HANDLE h = CreateFileA(
+          path,
+          0,
+          FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+          NULL,
+          OPEN_EXISTING,
+          FILE_FLAG_BACKUP_SEMANTICS,
+          NULL);
+      if (INVALID_HANDLE_VALUE == h)
+      {
+        DWORD err = GetLastError();
+        bool not_found = err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND || err == ERROR_INVALID_NAME;
+        result.m_Flags     = not_found ? 0 : FileInfo::kFlagError;
+        result.m_Timestamp = 0;
+        result.m_Size      = 0;
+        return result;
+      }
+
+      BY_HANDLE_FILE_INFORMATION info;
+      BOOL ok = GetFileInformationByHandle(h, &info);
+      CloseHandle(h);
+      if (!ok)
+      {
+        result.m_Flags     = FileInfo::kFlagError;
+        result.m_Timestamp = 0;
+        result.m_Size      = 0;
+        return result;
+      }
+
+      attrs = info.dwFileAttributes;
+      mtime = info.ftLastWriteTime;
+      size  = uint64_t(info.nFileSizeHigh) << 32 | info.nFileSizeLow;
+    }
+
     uint32_t flags = FileInfo::kFlagExists;
 
-    if (FILE_ATTRIBUTE_DIRECTORY & data.dwFileAttributes)
+    if (FILE_ATTRIBUTE_DIRECTORY & attrs)
       flags |= FileInfo::kFlagDirectory;
     else
       flags |= FileInfo::kFlagFile;
 
     result.m_Flags     = flags;
-    result.m_Timestamp = FileTimeToNanos(data.ftLastWriteTime);
-    result.m_Size      = uint64_t(data.nFileSizeHigh) << 32 | data.nFileSizeLow;
+    result.m_Timestamp = FileTimeToNanos(mtime);
+    result.m_Size      = size;
   }
   else
   {

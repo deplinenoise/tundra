@@ -74,19 +74,29 @@ function settings_error(cfg, tab, key, msg, ...)
   error(err, 0)
 end
 
--- Shortcut keys a Config (or a settings table it inherits) can use instead
--- of Env, as units do: Defines = { ... } appends to CPPDEFS, and so on.
--- These match the units' DeclToEnvMappings in tundra.syntax.native and
--- tundra.syntax.dotnet.
-config_env_shortcuts = {
+-- Shortcut keys shared between units (DeclToEnvMappings in tundra.syntax.native
+-- and tundra.syntax.dotnet) and Config declarations. Defined once here so both
+-- stay in sync.
+native_env_shortcuts = {
   Libs = "LIBS",
   Defines = "CPPDEFS",
   Includes = "CPPPATH",
   Frameworks = "FRAMEWORKS",
   LibPaths = "LIBPATH",
+}
+
+dotnet_env_shortcuts = {
   References = "CSLIBS",
   RefPaths = "CSLIBPATH",
 }
+
+config_env_shortcuts = {}
+for key, env_key in pairs(native_env_shortcuts) do
+  config_env_shortcuts[key] = env_key
+end
+for key, env_key in pairs(dotnet_env_shortcuts) do
+  config_env_shortcuts[key] = env_key
+end
 
 local config_keys = util.make_lookup_table {
   "Name", "Tools", "Env", "ReplaceEnv", "SupportedHosts", "DefaultOnHost",
@@ -96,6 +106,42 @@ for key, _ in pairs(config_env_shortcuts) do
   config_keys[key] = true
 end
 
+local function check_string_list(value, err_fn, label)
+  if type(value) ~= "table" or getmetatable(value) then
+    err_fn("%s must be a list of strings, got %s", label, errors.describe_value(value))
+  end
+  local count = 0
+  for k, v in pairs(value) do
+    if type(k) ~= "number" or k < 1 or k % 1 ~= 0 or type(v) ~= "string" then
+      err_fn("%s must be a list of strings, found [%s] = %s", label, tostring(k), errors.describe_value(v))
+    end
+    count = count + 1
+  end
+  for i = 1, count do
+    if value[i] == nil then
+      err_fn("%s must be a contiguous list of strings (missing element [%d])", label, i)
+    end
+  end
+end
+
+local function check_config_fields(cfg, tab)
+  local function fail(key, msg, ...)
+    settings_error(cfg, tab, key, msg, ...)
+  end
+  if tab.SupportedHosts ~= nil then
+    check_string_list(tab.SupportedHosts, function(msg, ...) fail("SupportedHosts", msg, ...) end, "SupportedHosts")
+  end
+  if tab.DefaultOnHost ~= nil and type(tab.DefaultOnHost) ~= "string" then
+    if type(tab.DefaultOnHost) ~= "table" or getmetatable(tab.DefaultOnHost) then
+      fail("DefaultOnHost", "DefaultOnHost must be a string or a list of strings, got %s", errors.describe_value(tab.DefaultOnHost))
+    end
+    check_string_list(tab.DefaultOnHost, function(msg, ...) fail("DefaultOnHost", msg, ...) end, "DefaultOnHost")
+  end
+  if tab.Virtual ~= nil and type(tab.Virtual) ~= "boolean" then
+    fail("Virtual", "Virtual must be a boolean, got %s", errors.describe_value(tab.Virtual))
+  end
+end
+
 local function make_config(args, site)
   if type(args) ~= "table" then
     errors.raise_at(site, "Config: expected a table, got %s", errors.describe_value(args))
@@ -103,7 +149,7 @@ local function make_config(args, site)
   config_sites[args] = site
 
   local name = args.Name
-  if not name then
+  if name == nil then
     errors.raise_at(site, "Config: no 'Name' specified for configuration")
   end
   if type(name) ~= "string" or not name:match("^[%w_]+-[%w_]+$") then
@@ -112,6 +158,7 @@ local function make_config(args, site)
 
   local what = string.format("Config %q", name)
   errors.check_keys(args, config_keys, what, site)
+  check_config_fields(args, args)
 
   if args.SubConfigs then
     if not args.DefaultSubConfig then
@@ -156,10 +203,16 @@ local function make_config(args, site)
     end
     for k, _ in pairs(inherit) do
       if not config_keys[k] then
-        settings_error(args, inherit, k, "unknown key '%s'%s; allowed keys are: %s",
-          tostring(k), errors.suggest(k, config_keys), errors.list_names(config_keys))
+        if type(k) == "string" then
+          settings_error(args, inherit, k, "unknown key '%s'%s; allowed keys are: %s",
+            k, errors.suggest(k, config_keys), errors.list_names(config_keys))
+        else
+          settings_error(args, inherit, k, "unexpected key %s; allowed keys are: %s",
+            errors.describe_value(k), errors.list_names(config_keys))
+        end
       end
     end
+    check_config_fields(args, inherit)
     if inherit.Inherit ~= nil and type(inherit.Inherit) ~= "table" then
       settings_error(args, inherit, "Inherit", "Inherit must be a table of settings, got %s",
         errors.describe_value(inherit.Inherit))
@@ -266,6 +319,20 @@ function _G.Build(args)
       errors.raise_at(site, "Build: Options must be a table")
     end
     errors.check_keys(args.Options, build_option_keys, "Build Options", site)
+    local max_exp = args.Options.MaxExpensiveJobs
+    if max_exp ~= nil and (type(max_exp) ~= "number" or max_exp < 1 or max_exp > 2147483647 or max_exp % 1 ~= 0) then
+      errors.raise_at(site, "Build: Options.MaxExpensiveJobs must be a positive 32-bit integer, got %s", errors.describe_value(max_exp))
+    end
+  end
+
+  if args.ScriptDirs ~= nil then
+    check_string_list(args.ScriptDirs, function(msg, ...) errors.raise_at(site, "Build: " .. msg, ...) end, "ScriptDirs")
+  end
+  if args.ContentDigestExtensions ~= nil then
+    check_string_list(args.ContentDigestExtensions, function(msg, ...) errors.raise_at(site, "Build: " .. msg, ...) end, "ContentDigestExtensions")
+  end
+  if args.SubVariants ~= nil then
+    check_string_list(args.SubVariants, function(msg, ...) errors.raise_at(site, "Build: " .. msg, ...) end, "SubVariants")
   end
 
   local configs, variants, subvariants = {}, {}, {}

@@ -21,7 +21,7 @@ local function iter_inherits(config, name)
       if not my_tab then break end
       tab = my_tab.Inherit
       local v = my_tab[name]
-      if v then return v, my_tab end
+      if v ~= nil then return v, my_tab end
     end
   end
 end
@@ -104,19 +104,32 @@ local function setup_env(env, build_data, tuple, build_id)
     nodegen.replace_filtered_env_vars(env, build_data.ReplaceEnv, build_id, false)
   end
 
-  -- Incorporate matching values from the config's Env and ReplaceEnv.
-  for env_tab in iter_inherits(config, "Env") do
-    nodegen.append_filtered_env_vars(env, env_tab, build_id, false)
-  end
-  for env_tab in iter_inherits(config, "ReplaceEnv") do
-    nodegen.replace_filtered_env_vars(env, env_tab, build_id, false)
+  -- Collect the config inheritance chain so we can apply settings base-first
+  -- (parent tables before child config). Within each table: Env, then shortcut
+  -- keys (Defines, Libs, ...), then ReplaceEnv. That way a child's ReplaceEnv
+  -- overrides an inherited Defines/Env, while a child's Defines appends after
+  -- an inherited ReplaceEnv.
+  local chain = {}
+  do
+    local tab = config
+    while tab do
+      chain[#chain + 1] = tab
+      tab = tab.Inherit
+    end
   end
 
-  -- Shortcut keys such as Defines append to their environment variables,
-  -- like the same keys on units.
-  for key, env_key in pairs(buildfile.config_env_shortcuts) do
-    for value in iter_inherits(config, key) do
-      nodegen.append_filtered_env_vars(env, { [env_key] = value }, build_id, false)
+  for i = #chain, 1, -1 do
+    local tab = chain[i]
+    if tab.Env ~= nil then
+      nodegen.append_filtered_env_vars(env, tab.Env, build_id, false)
+    end
+    for key, env_key in pairs(buildfile.config_env_shortcuts) do
+      if tab[key] ~= nil then
+        nodegen.append_filtered_env_vars(env, { [env_key] = tab[key] }, build_id, false)
+      end
+    end
+    if tab.ReplaceEnv ~= nil then
+      nodegen.replace_filtered_env_vars(env, tab.ReplaceEnv, build_id, false)
     end
   end
 
@@ -153,7 +166,7 @@ local function setup_envs(tuple, configs, default_env, build_data)
 end
 
 
-function parse_units(build_tuples, args, passes)
+function parse_units(build_tuples, args, passes, build_site)
   if args.SyntaxExtensions then
     print("*WARNING* SyntaxExtensions has been deprecated. Use require instead.")
   end
@@ -162,9 +175,9 @@ function parse_units(build_tuples, args, passes)
   end
 
   local function chunk ()
-    local raw_nodes, default_nodes, always_nodes = decl.parse(args.Units or "units.lua")
+    local raw_nodes, default_nodes, always_nodes = decl.parse(args.Units or "units.lua", build_site)
     if #default_nodes == 0 and #always_nodes == 0 then
-      errors.raise("no default unit to build was set; name one with Default \"unit-name\"")
+      errors.raise_at(build_site, "no default unit to build was set; name one with Default \"unit-name\"")
     end
     return { raw_nodes, default_nodes, always_nodes }
   end
@@ -174,6 +187,9 @@ function parse_units(build_tuples, args, passes)
   if success then
     return result[1], result[2], result[3]
   else
+    if build_site and errors.is_user_error(result) and not result.Site then
+      result.Site = build_site
+    end
     print("Build script execution failed")
     errors.die(result)
   end
@@ -234,7 +250,7 @@ function generate_dag(build_tuples, args, passes, configs, default_env, build_da
     end
   end
 
-  local raw_nodes, default_nodes, always_nodes = parse_units(build_tuples, args, passes)
+  local raw_nodes, default_nodes, always_nodes = parse_units(build_tuples, args, passes, build_data and build_data.Site)
 
   local results = {}
 

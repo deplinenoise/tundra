@@ -141,7 +141,65 @@ local function save_scanners(w, scanners)
   w:end_array()
 end
 
-local function save_nodes(w, nodes, pass_to_index, scanner_to_index)
+local function get_env_blocks(nodes)
+  local env_blocks = {}
+  local table_to_index = {}
+  local content_to_index = {}
+
+  for _, node in ipairs(nodes) do
+    local env = node.env
+    if env and table_to_index[env] == nil then
+      local keys = {}
+      local key_map = {}
+      for k, _ in pairs(env) do
+        local ks = tostring(k)
+        keys[#keys + 1] = ks
+        key_map[ks] = k
+      end
+
+      if #keys == 0 then
+        table_to_index[env] = -1
+      else
+        table.sort(keys)
+        local sig_parts = {}
+        local entries = {}
+        for i = 1, #keys do
+          local k = keys[i]
+          local v = tostring(env[key_map[k]])
+          sig_parts[i] = #k .. ":" .. k .. "=" .. #v .. ":" .. v
+          entries[i] = { k, v }
+        end
+        local sig = table.concat(sig_parts, "\0")
+        local idx = content_to_index[sig]
+        if not idx then
+          idx = #env_blocks
+          env_blocks[#env_blocks + 1] = entries
+          content_to_index[sig] = idx
+        end
+        table_to_index[env] = idx
+      end
+    end
+  end
+
+  return env_blocks, table_to_index
+end
+
+local function save_env_blocks(w, env_blocks)
+  w:begin_array("EnvBlocks")
+  for _, block in ipairs(env_blocks) do
+    w:begin_array()
+    for _, kv in ipairs(block) do
+      w:begin_object()
+      w:write_string(kv[1], "Key")
+      w:write_string(kv[2], "Value")
+      w:end_object()
+    end
+    w:end_array()
+  end
+  w:end_array()
+end
+
+local function save_nodes(w, nodes, pass_to_index, scanner_to_index, env_to_index)
   w:begin_array("Nodes")
   for idx, node in ipairs(nodes) do
     w:begin_object()
@@ -178,21 +236,10 @@ local function save_nodes(w, nodes, pass_to_index, scanner_to_index)
     dump_file_list(node.outputs, "Outputs")
     dump_file_list(node.aux_outputs, "AuxOutputs")
 
-    -- Save environment strings
-    local env_count = 0
-    for k, v in util.nil_pairs(node.env) do
-      env_count = env_count + 1
-    end
-
-    if env_count > 0 then
-      w:begin_array("Env")
-      for k, v in pairs(node.env) do
-        w:begin_object()
-        w:write_string(k, "Key")
-        w:write_string(v, "Value")
-        w:end_object()
-      end
-      w:end_array()
+    -- Reference deduplicated environment block (if non-empty)
+    local env_block_idx = node.env and env_to_index[node.env]
+    if env_block_idx and env_block_idx >= 0 then
+      w:write_number(env_block_idx, "EnvBlockIndex")
     end
 
     if node.scanner then
@@ -334,8 +381,10 @@ local function save_signatures(w, accessed_lua_files)
   w:end_array()
 
   -- Names only: the driver computes the digests of the values.
+  local accessed_env_vars = util.table_keys(native.get_accessed_env_vars())
+  table.sort(accessed_env_vars)
   w:begin_array("EnvSignatures")
-  for _, name in ipairs(util.table_keys(native.get_accessed_env_vars())) do
+  for _, name in ipairs(accessed_env_vars) do
     w:write_string(name)
   end
   w:end_array()
@@ -376,8 +425,9 @@ function save_dag_data(bindings, default_variant, default_subvariant, content_di
 
   check_deps(nodes)
 
-  -- Find scanners
+  -- Find scanners and deduplicated environment blocks
   local scanners, scanner_to_index = get_scanners(nodes)
+  local env_blocks, env_to_index = get_env_blocks(nodes)
 
   local w = njson.new(json_file)
 
@@ -385,7 +435,8 @@ function save_dag_data(bindings, default_variant, default_subvariant, content_di
   save_configs(w, bindings, default_variant, default_subvariant)
   save_passes(w, passes)
   save_scanners(w, scanners)
-  save_nodes(w, nodes, pass_to_index, scanner_to_index)
+  save_env_blocks(w, env_blocks)
+  save_nodes(w, nodes, pass_to_index, scanner_to_index, env_to_index)
   save_signatures(w, accessed_lua_files)
 
   if content_digest_exts and #content_digest_exts > 0 then

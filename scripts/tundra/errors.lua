@@ -8,15 +8,30 @@
 
 module(..., package.seeall)
 
+local native = require "tundra.native"
+local is_windows = native.host_platform == "windows"
+
+local function normalize_source(s)
+  if is_windows then
+    return s:gsub("\\", "/"):lower()
+  end
+  return s:gsub("\\", "/")
+end
+
 -- The "@<dir>/" prefix shared by the source names of tundra's own scripts,
 -- or nil if they are loaded by bare relative names ("@tundra/errors.lua").
 local script_root = nil
 do
   local src = debug.getinfo(1, "S").source
-  script_root = src:match("^(@.*[/\\])tundra[/\\]errors%.lua$")
+  local root = src:match("^(@.*[/\\])tundra[/\\]errors%.lua$")
+  if root then
+    script_root = normalize_source(root)
+  end
 end
 
-local show_internal = (os.getenv("TUNDRA_LUA_TRACEBACK") or "") ~= ""
+-- Read via C++ so TUNDRA_LUA_TRACEBACK isn't recorded in the DAG's
+-- EnvSignatures: enabling tracebacks shouldn't force a DAG rebuild.
+local show_internal = native.show_lua_traceback == true
 
 -- True if a chunk source name (as given by debug.getinfo) is a file written
 -- by the user rather than one of tundra's scripts.
@@ -24,11 +39,12 @@ function is_user_source(source)
   if type(source) ~= "string" or source:sub(1, 1) ~= "@" then
     return false
   end
+  local norm = normalize_source(source)
   if script_root then
-    if source:sub(1, #script_root) == script_root then
+    if norm:sub(1, #script_root) == script_root then
       return false
     end
-  elseif source:match("^@tundra[/\\]") or source == "@tundra.lua" or source == "@strict.lua" then
+  elseif norm:match("^@tundra/") or norm == "@strict.lua" then
     -- Tundra's scripts loaded relative to the current directory.
     return false
   end
@@ -364,20 +380,63 @@ local function source_lines(file)
   return lines or nil
 end
 
+local function escape_lua_pattern(s)
+  return (s:gsub("([%(%)%.%%%+%-%*%?%[%]%^%$])", "%%%1"))
+end
+
+-- Replace quoted strings with empty quotes and strip "--" comments outside
+-- strings in a single linear pass, so "--" inside strings (e.g. "--std=c++14")
+-- doesn't hide closing braces later on the line.
+local function strip_strings_and_comments(line)
+  local out = {}
+  local i, len = 1, #line
+  while i <= len do
+    local ch = line:sub(i, i)
+    if ch == '"' or ch == "'" then
+      local q = ch
+      out[#out + 1] = q
+      i = i + 1
+      while i <= len do
+        local c = line:sub(i, i)
+        if c == "\\" then
+          i = i + 2
+        elseif c == q then
+          i = i + 1
+          break
+        else
+          i = i + 1
+        end
+      end
+      out[#out + 1] = q
+    elseif ch == "-" and line:sub(i + 1, i + 1) == "-" then
+      break
+    else
+      out[#out + 1] = ch
+      i = i + 1
+    end
+  end
+  return table.concat(out)
+end
+
 -- Best-effort site of a table assigned to the variable 'name' in 'file'
 -- (e.g. "local common = { ... }"), or of 'key' inside that table if given.
 -- Returns nil if the definition can't be found unambiguously.
 function find_table_site(file, name, key)
+  if type(name) ~= "string" then
+    return nil
+  end
   local lines = source_lines(file)
   if not lines then
     return nil
   end
 
+  local escaped_name = escape_lua_pattern(name)
   local start = nil
-  local def_pat1 = "^%s*local%s+" .. name .. "%s*=%s*{"
-  local def_pat2 = "^%s*" .. name .. "%s*=%s*{"
+  local def_pat1 = "^%s*local%s+" .. escaped_name .. "%s*=%s*{"
+  local def_pat2 = "^%s*" .. escaped_name .. "%s*=%s*{"
   for i, line in ipairs(lines) do
-    if line:match(def_pat1) or line:match(def_pat2) then
+    local code = strip_strings_and_comments(line)
+    if code:match(def_pat1) or code:match(def_pat2) then
       if start then
         return nil -- defined more than once; don't guess
       end
@@ -388,19 +447,24 @@ function find_table_site(file, name, key)
     return nil
   end
 
-  if key then
+  if type(key) == "string" then
     -- Look for the key directly inside the table's braces (not in nested
     -- tables). Strings and comments are blanked first so that braces in
     -- them don't count; keys split across lines aren't found.
+    local escaped_key = escape_lua_pattern(key)
     local function has_key(segment)
-      return segment:match("^%s*" .. key .. "%s*=") or segment:match("[,;%s]" .. key .. "%s*=")
+      return segment:match("^%s*" .. escaped_key .. "%s*=") or segment:match("[,;%s]" .. escaped_key .. "%s*=")
     end
     local depth = 0
     for i = start, #lines do
-      local code = lines[i]:gsub("%-%-.*$", ""):gsub('"[^"]*"', '""'):gsub("'[^']*'", "''")
+      local code = strip_strings_and_comments(lines[i])
       local pos = 1
       if i == start then
-        pos = code:find("{", 1, true) + 1
+        local open_brace = code:find("{", 1, true)
+        if not open_brace then
+          return { File = file, Line = start }
+        end
+        pos = open_brace + 1
         depth = 1
       end
       -- Walk the line, checking for the key wherever we're at depth 1.

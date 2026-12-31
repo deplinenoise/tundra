@@ -92,6 +92,13 @@ struct EnvVarData
   FrozenString m_Name;
   FrozenString m_Value;
 };
+static_assert(sizeof(EnvVarData) == 8, "struct layout");
+
+struct EnvBlockData
+{
+  FrozenArray<EnvVarData> m_EnvVars;
+};
+static_assert(sizeof(EnvBlockData) == 8, "struct layout");
 
 struct NodeData
 {
@@ -120,10 +127,12 @@ struct NodeData
   FrozenArray<FrozenFileAndHash>  m_InputFiles;
   FrozenArray<FrozenFileAndHash>  m_OutputFiles;
   FrozenArray<FrozenFileAndHash>  m_AuxOutputFiles;
-  FrozenArray<EnvVarData>         m_EnvVars;
+  int32_t                         m_EnvBlockIndex;
   FrozenPtr<ScannerData>          m_Scanner;
   uint32_t                        m_Flags;
 };
+static_assert(offsetof(NodeData, m_EnvBlockIndex) == 56, "struct layout");
+static_assert(sizeof(NodeData) == 68, "struct layout");
 
 struct PassData
 {
@@ -132,7 +141,7 @@ struct PassData
 
 struct DagData
 {
-  static const uint32_t         MagicNumber   = 0x15890110 ^ kTundraHashMagic;
+  static const uint32_t         MagicNumber   = 0x15890111 ^ kTundraHashMagic;
 
   uint32_t                      m_MagicNumber;
 
@@ -141,6 +150,7 @@ struct DagData
   FrozenPtr<NodeData>           m_NodeData;
 
   FrozenArray<PassData>         m_Passes;
+  FrozenArray<EnvBlockData>     m_EnvBlocks;
 
   int32_t                       m_ConfigCount;
   FrozenPtr<FrozenString>       m_ConfigNames;

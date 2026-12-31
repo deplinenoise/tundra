@@ -164,6 +164,7 @@ bool BinaryWriterFlush(BinaryWriter* self, const char* out_fn)
   }
 
   bool success = true;
+  int  saved_errno = 0;
 
   const size_t seg_count = self->m_Segments.m_Size;
   BinarySegment** segs = self->m_Segments.m_Storage;
@@ -172,7 +173,11 @@ bool BinaryWriterFlush(BinaryWriter* self, const char* out_fn)
 
   for (size_t i = 0; success && i < seg_count; ++i)
   {
-    success = BinarySegmentWrite(segs[i], f);
+    if (!BinarySegmentWrite(segs[i], f))
+    {
+      saved_errno = errno;
+      success = false;
+    }
     data_size += BinarySegmentSize(segs[i]);
   }
 
@@ -182,20 +187,35 @@ bool BinaryWriterFlush(BinaryWriter* self, const char* out_fn)
     trailer.m_MagicNumber = BinaryFileTrailer::MagicNumber;
     trailer.m_Reserved    = 0;
     trailer.m_FileSize    = data_size + sizeof(BinaryFileTrailer);
-    success = 1 == fwrite(&trailer, sizeof trailer, 1, f);
+    if (1 != fwrite(&trailer, sizeof trailer, 1, f))
+    {
+      saved_errno = errno;
+      success = false;
+    }
   }
 
   // Buffered data is only written out here, so errors such as a full disk
   // may only be reported by fflush() or fclose().
   if (0 != fflush(f) || ferror(f))
+  {
+    if (success)
+      saved_errno = errno;
     success = false;
+  }
 
   if (0 != fclose(f))
+  {
+    if (success)
+      saved_errno = errno;
     success = false;
+  }
 
   if (!success)
   {
-    Log(kWarning, "failed to write %s: %s", out_fn, strerror(errno));
+    if (saved_errno)
+      Log(kWarning, "failed to write %s: %s", out_fn, strerror(saved_errno));
+    else
+      Log(kWarning, "failed to write %s", out_fn);
     remove(out_fn);
   }
 

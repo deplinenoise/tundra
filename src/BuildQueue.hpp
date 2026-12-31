@@ -16,6 +16,7 @@ namespace t2
   struct ScanCache;
   struct StatCache;
   struct DigestCache;
+  struct ExecEnv;
 
   struct BuildQueueConfig
   {
@@ -44,6 +45,8 @@ namespace t2
     void*           m_FileSigningLog;
     Mutex*          m_FileSigningLogMutex;
     int32_t         m_MaxExpensiveCount;
+    int             m_EnvBlockCount;
+    const ExecEnv* const* m_EnvBlocks;
   };
 
   struct BuildQueue;

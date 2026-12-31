@@ -266,5 +266,130 @@ deftest {
 				expect_no_internal_stack $output;
 			});
 		},
+		"Double-dash flags and unusual keys in inherited settings tables" => sub {
+			# "--" inside a string must not hide closing braces and throw off line numbers.
+			my $build = chain_build_file("common", "\tEnv = { CCOPTS = { \"--std=c++14\" } },\n\tLisb = { \"m\" },\n");
+			my $key_line = line_of($build, "Lisb =");
+			with_sandbox({ "tundra.lua" => $build, "units.lua" => $other_host, "a.c" => "x\n" }, sub {
+				my $output = run_tundra_expect_failure 'foo-gcc';
+				expect_match $output, qr/tundra\.lua\($key_line\): error: Config "foo-gcc", in settings inherited from 'common': unknown key 'Lisb'/;
+				expect_no_internal_stack $output;
+			});
+
+			# Non-string and Lua-pattern-metacharacter keys must not crash error reporting.
+			foreach my $bad_entry ("\t[true] = 1,\n", "\tEnv = {},\n\t[\"Env(\"] = 1,\n") {
+				$build = chain_build_file("common", $bad_entry);
+				with_sandbox({ "tundra.lua" => $build, "units.lua" => $other_host, "a.c" => "x\n" }, sub {
+					my $output = run_tundra_expect_failure 'foo-gcc';
+					expect_match $output, qr/tundra\.lua\(\d+\): error: Config "foo-gcc", in settings inherited from 'common':/;
+					expect_no_internal_stack $output;
+				});
+			}
+		},
+		"Invalid Config patterns are rejected without Lua pattern injection" => sub {
+			foreach my $pat ("", "foo--debug", "foo-gcc-debug-default-extra", "foo-gcc-d[ebug", "foo-.*", "foo-(gcc)") {
+				my $units = "Program { -- here\n\tName = \"foo\",\n\tSources = { { \"a.c\"; Config = \"$pat\" } },\n}\nDefault \"foo\"\n";
+				expect_error $units, "-- here", qr/Config pattern .* can never match:/;
+			}
+		},
+		"Default(nil) and Always(nil) are errors" => sub {
+			foreach my $kw ("Default", "Always") {
+				my $units = "UpperCaseFile { Name = \"foo\", InputFile = \"a.c\", OutputFile = \"\$(OBJECTDIR)/a\" }\n$kw(nil) -- here\n";
+				expect_error $units, "-- here", qr/$kw: expected a unit name or a unit, got nil/;
+			}
+		},
+		"Missing Units file and missing Default report against Build without internal stack" => sub {
+			my $build = $build_file;
+			my $build_line = line_of($build, "Build {");
+			$build =~ s/Units = "units.lua"/Units = "no-such-units.lua"/;
+			with_sandbox({ "tundra.lua" => $build, "a.c" => "x\n" }, sub {
+				my $output = run_tundra_expect_failure 'foo-gcc';
+				expect_match $output, qr/tundra\.lua\($build_line\): error: couldn't load units script/;
+				expect_no_internal_stack $output;
+			});
+
+			my $no_default = "UpperCaseFile { Name = \"foo\", InputFile = \"a.c\", OutputFile = \"\$(OBJECTDIR)/a\" }\n";
+			with_sandbox({ "tundra.lua" => $build_file, "units.lua" => $no_default, "a.c" => "x\n" }, sub {
+				my $output = run_tundra_expect_failure 'foo-gcc';
+				expect_match $output, qr/tundra\.lua\($build_line\): error: no default unit to build was set/;
+				expect_no_internal_stack $output;
+			});
+		},
+		"Tools = false and invalid Build/Config fields are rejected" => sub {
+			my $build = $build_file;
+			$build =~ s/Tools = \{ "gcc" \},/Tools = false,/;
+			with_sandbox({ "tundra.lua" => $build, "units.lua" => $other_host, "a.c" => "x\n" }, sub {
+				my $output = run_tundra_expect_failure 'foo-gcc';
+				expect_match $output, qr/Tools must be a list, got boolean \(false\)/;
+				expect_no_internal_stack $output;
+			});
+
+			foreach my $bad_max (0, 2147483648) {
+				$build = $build_file;
+				$build =~ s/\tUnits = "units.lua",/\tOptions = { MaxExpensiveJobs = $bad_max },\n\tUnits = "units.lua",/;
+				with_sandbox({ "tundra.lua" => $build, "units.lua" => $other_host, "a.c" => "x\n" }, sub {
+					my $output = run_tundra_expect_failure 'foo-gcc';
+					expect_match $output, qr/MaxExpensiveJobs must be a positive 32-bit integer/;
+					expect_no_internal_stack $output;
+				});
+			}
+
+			foreach my $case (
+				[ 'SupportedHosts = "linux",',                 qr/SupportedHosts must be a list of strings/ ],
+				[ 'SupportedHosts = { [0] = "linux" },',       qr/SupportedHosts must be a list of strings/ ],
+				[ 'SupportedHosts = { [2] = "linux" },',       qr/SupportedHosts must be a contiguous list of strings/ ],
+				[ 'DefaultOnHost = 42,',                       qr/DefaultOnHost must be a string or a list of strings/ ],
+				[ 'Virtual = "yes",',                          qr/Virtual must be a boolean/ ],
+			) {
+				$build = $build_file;
+				$build =~ s/SupportedHosts = \{ native\.host_platform \},/$case->[0]/;
+				with_sandbox({ "tundra.lua" => $build, "units.lua" => $other_host, "a.c" => "x\n" }, sub {
+					my $output = run_tundra_expect_failure 'foo-gcc';
+					expect_match $output, $case->[1];
+					expect_no_internal_stack $output;
+				});
+			}
+
+			$build = $build_file;
+			$build =~ s/\tUnits = "units.lua",/\tContentDigestExtensions = ".c",\n\tUnits = "units.lua",/;
+			with_sandbox({ "tundra.lua" => $build, "units.lua" => $other_host, "a.c" => "x\n" }, sub {
+				my $output = run_tundra_expect_failure 'foo-gcc';
+				expect_match $output, qr/ContentDigestExtensions must be a list of strings/;
+				expect_no_internal_stack $output;
+			});
+		},
+		"Invalid Blueprint Keys and explicit false boolean properties" => sub {
+			my $bad_keys = <<'EOT';
+DefRule { -- here
+	Name = "Gen",
+	Command = "cp $(<) $(@)",
+	Blueprint = { Opts = { Type = "table", Keys = { Foo = { Type = "strng" } } } },
+	Setup = function(env, data) return { InputFiles = { "a.c" }, OutputFiles = { "$(OBJECTDIR)/x" } } end,
+}
+Default "x"
+EOT
+			expect_error $bad_keys, "-- here", qr/Blueprint entry 'Opts\.Foo' has unsupported Type string "strng"/;
+
+			my $false_bool = <<'EOT';
+DefRule {
+	Name = "BoolRule",
+	Command = "echo $(VAL) > $(@)",
+	Blueprint = {
+		Name = { Type = "string", Required = true },
+		Flag = { Type = "boolean", Required = true },
+	},
+	Setup = function(env, data)
+		env:set("VAL", type(data.Flag) .. ":" .. tostring(data.Flag))
+		return { InputFiles = { "a.c" }, OutputFiles = { "$(OBJECTDIR)/flag.txt" } }
+	end,
+}
+BoolRule { Name = "b", Flag = false }
+Default "b"
+EOT
+			with_sandbox({ "tundra.lua" => $build_file, "units.lua" => $false_bool, "a.c" => "x\n" }, sub {
+				run_tundra 'foo-gcc';
+				expect_output_contents 'flag.txt', "boolean:false\n";
+			});
+		},
 	]
 };

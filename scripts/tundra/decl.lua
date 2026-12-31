@@ -50,13 +50,21 @@ local function new_parser()
   end
 
   obj.Functions["Default"] = function(default_obj)
+    local site = errors.user_frame(2)
+    if default_obj == nil then
+      errors.raise_at(site, "Default: expected a unit name or a unit, got nil")
+    end
     obj.DefaultTargets[#obj.DefaultTargets + 1] = default_obj
-    obj.DefaultSites[#obj.DefaultTargets] = errors.user_frame(2)
+    obj.DefaultSites[#obj.DefaultTargets] = site
   end
 
   obj.Functions["Always"] = function(always_obj)
+    local site = errors.user_frame(2)
+    if always_obj == nil then
+      errors.raise_at(site, "Always: expected a unit name or a unit, got nil")
+    end
     obj.AlwaysTargets[#obj.AlwaysTargets + 1] = always_obj
-    obj.AlwaysSites[#obj.AlwaysTargets] = errors.user_frame(2)
+    obj.AlwaysSites[#obj.AlwaysTargets] = site
   end
 
   current = setmetatable(obj, _decl_meta)
@@ -73,11 +81,11 @@ function add_function(name, fn)
   end
 end
 
-function _decl_meta:parse_rec(data)
+function _decl_meta:parse_rec(data, site)
   local chunk
   if type(data) == "table" then
     for _, gen in ipairs(data) do
-       self:parse_rec(gen)
+      self:parse_rec(gen, site)
     end
     return
   elseif type(data) == "function" then
@@ -86,10 +94,10 @@ function _decl_meta:parse_rec(data)
     local err
     chunk, err = loadfile(data)
     if not chunk then
-      errors.raise("couldn't load units script: %s", tostring(err))
+      errors.raise_at(site, "couldn't load units script: %s", tostring(err))
     end
   else
-    errors.raise("Units: expected a file name, a function or a list of them, got %s", errors.describe_value(data))
+    errors.raise_at(site, "Units: expected a file name, a function or a list of them, got %s", errors.describe_value(data))
   end
 
   setfenv(chunk, self.FunctionEnv)
@@ -127,10 +135,10 @@ function _decl_meta:check()
   check_targets("Always", self.AlwaysTargets, self.AlwaysSites)
 end
 
-function parse(data)
+function parse(data, site)
   p = new_parser()
   current = p
-  p:parse_rec(data)
+  p:parse_rec(data, site)
   current = nil
   p:check()
   return p.Results, p.DefaultTargets, p.AlwaysTargets

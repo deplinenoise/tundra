@@ -33,6 +33,8 @@
 #if defined(TUNDRA_WIN32)
 
 #include <assert.h>
+#include <limits.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -165,19 +167,63 @@ static void FreeFd(int job_id, HANDLE h)
   SetEndOfFile(h);
 }
 
-static struct Win32EnvBinding
+struct ExecEnv
 {
-  const char* m_Name;
-  const char* m_Value;
-  size_t      m_NameLength;
-} g_Win32Env[1024];
+  WCHAR* m_WideBlock;
+};
 
-static char UTF8_WindowsEnvironment[128*1024];
+struct Win32EnvEntry
+{
+  const WCHAR* m_Entry;    // points into s_Win32EnvStrings ("NAME=VALUE\0")
+  size_t       m_NameLen;  // in WCHARs before '='
+  size_t       m_EntryLen; // total WCHARs including NUL terminator
+};
 
-static size_t g_Win32EnvCount;
+struct Win32ChildEnvItem
+{
+  const WCHAR* m_Name;
+  const WCHAR* m_Value;
+  size_t       m_NameLen;
+  size_t       m_ValueLen;
+  int          m_Order;    // original index so duplicate keys keep the last value
+};
+
+static WCHAR*         s_Win32EnvStrings = nullptr;
+static Win32EnvEntry* s_Win32Env        = nullptr;
+static size_t         s_Win32EnvCount   = 0;
+
+// Case-insensitive ordinal comparison matching Windows' RtlSetEnvironmentVariable
+// ordering requirement for CREATE_UNICODE_ENVIRONMENT blocks.
+static int CompareEnvNameWide(const WCHAR* a, size_t len_a, const WCHAR* b, size_t len_b)
+{
+  const WCHAR* pa = len_a > 0 ? a : L"";
+  const WCHAR* pb = len_b > 0 ? b : L"";
+  int cmp = CompareStringOrdinal(pa, int(len_a), pb, int(len_b), TRUE);
+  if (0 == cmp)
+    Croak("CompareStringOrdinal failed for environment variable name");
+  return cmp - CSTR_EQUAL;
+}
+
+static bool Win32EnvEntryLess(const Win32EnvEntry& a, const Win32EnvEntry& b)
+{
+  return CompareEnvNameWide(a.m_Entry, a.m_NameLen, b.m_Entry, b.m_NameLen) < 0;
+}
+
+static bool Win32ChildEnvItemLess(const Win32ChildEnvItem& a, const Win32ChildEnvItem& b)
+{
+  int cmp = CompareEnvNameWide(a.m_Name, a.m_NameLen, b.m_Name, b.m_NameLen);
+  if (0 != cmp)
+    return cmp < 0;
+  return a.m_Order < b.m_Order;
+}
 
 void ExecInit(int thread_count)
 {
+  static bool s_Initialized = false;
+  if (s_Initialized)
+    return;
+  s_Initialized = true;
+
   s_TempFiles = (HANDLE*) calloc(thread_count, sizeof s_TempFiles[0]);
   s_TundraPid = GetCurrentProcessId();
 
@@ -186,125 +232,271 @@ void ExecInit(int thread_count)
 
   MutexInit(&s_FdMutex);
 
-  // Initialize win32 env block. We're going to let it leak.
-  // This block contains a series of nul-terminated strings, with a double nul
-  // terminator to indicated the end of the data.
+  // Snapshot the parent environment directly as UTF-16 (no 128 KB fixed buffer
+  // and no UTF-16 -> UTF-8 -> UTF-16 round-trip). Kept for process lifetime.
+  WCHAR* wide_env = GetEnvironmentStringsW();
+  s_Win32EnvStrings = wide_env;
 
-  // Since all our operations are in UTF8 space, we're going to convert the windows environment once on startup into utf8 as well,
-  // so that all follow up operations are fast.
-  WCHAR* widecharenv = GetEnvironmentStringsW();
-  WCHAR* searchForDoubleNull = widecharenv;
-  int len = 0;
-  while ((*(searchForDoubleNull + len)) != 0 || (*(searchForDoubleNull + len + 1)) != 0) len++;
-  len += 2;
-  WideCharToMultiByte(CP_UTF8, 0, widecharenv, len, UTF8_WindowsEnvironment, sizeof UTF8_WindowsEnvironment, NULL, NULL);
-
-  const char* env = UTF8_WindowsEnvironment;
   size_t env_count = 0;
-
-  while (*env && env_count < ARRAY_SIZE(g_Win32Env))
+  if (wide_env)
   {
-    size_t len = strlen(env);
-
-    if (const char* eq = strchr(env, '='))
+    for (const WCHAR* p = wide_env; *p; p += wcslen(p) + 1)
     {
-      // Discard empty variables that Windows sometimes has internally
-      if (eq != env)
-      {
-        g_Win32Env[env_count].m_Name = env;
-        g_Win32Env[env_count].m_Value = eq+1;
-        g_Win32Env[env_count].m_NameLength = size_t(eq - env);
+      const WCHAR* eq = wcschr(p, L'=');
+      // Discard empty-name entries (such as "=C:=...") that Windows maintains internally.
+      if (eq && eq != p)
         ++env_count;
-      }
     }
-
-    env += len + 1;
   }
 
-  g_Win32EnvCount = env_count;
-}
-
-static bool
-AppendEnvVar(char* block, size_t block_size, size_t *cursor, const char *name, size_t name_len, const char* value)
-{
-  size_t value_len = strlen(value);
-  size_t pos       = *cursor;
-
-  if (pos + name_len + value_len + 2 > block_size)
-    return false;
-
-  memcpy(block + pos, name, name_len);
-  pos += name_len;
-
-  block[pos++] = '=';
-  memcpy(block + pos, value, value_len);
-  pos += value_len;
-
-  block[pos++] = '\0';
-
-  *cursor = pos;
-  return true;
-}
-
-extern char* s_Win32EnvBlock;
-
-static bool
-MakeEnvBlock(char* env_block, size_t block_size, const EnvVariable *env_vars, int env_count, size_t* out_env_block_length)
-{
-  size_t cursor = 0;
-  size_t env_var_len[ARRAY_SIZE(g_Win32Env)];
-  unsigned char used_env[ARRAY_SIZE(g_Win32Env)];
-
-  if (env_count > int(sizeof used_env))
-    return false;
-
-  for (int i = 0; i < env_count; ++i)
+  if (env_count > 0)
   {
-    env_var_len[i] = strlen(env_vars[i].m_Name);
-  }
+    s_Win32Env = (Win32EnvEntry*) malloc(env_count * sizeof(Win32EnvEntry));
+    if (!s_Win32Env)
+      Croak("couldn't allocate parent environment index");
 
-  memset(used_env, 0, sizeof(used_env));
-
-  // Loop through windows environment block and emit anything we're not going to override.
-  for (size_t i = 0, count = g_Win32EnvCount; i < count; ++i)
-  {
-    bool replaced = false;
-
-    for (int x = 0; !replaced && x < env_count; ++x)
+    size_t idx = 0;
+    for (const WCHAR* p = wide_env; *p; p += wcslen(p) + 1)
     {
-      if (used_env[x])
-        continue;
-
-      size_t len = env_var_len[x];
-      if (len == g_Win32Env[i].m_NameLength && 0 == _memicmp(g_Win32Env[i].m_Name, env_vars[x].m_Name, len))
+      const size_t len = wcslen(p);
+      const WCHAR* eq = wcschr(p, L'=');
+      if (eq && eq != p)
       {
-        if (!AppendEnvVar(env_block, block_size, &cursor, env_vars[x].m_Name, len, env_vars[x].m_Value))
-          return false;
-        replaced = true;
-        used_env[x] = 1;
+        s_Win32Env[idx].m_Entry    = p;
+        s_Win32Env[idx].m_NameLen  = size_t(eq - p);
+        s_Win32Env[idx].m_EntryLen = len + 1;
+        ++idx;
       }
     }
 
-    if (!replaced)
+    // Ensure parent entries are sorted in case-insensitive ordinal order so
+    // ExecCreateEnv() can two-way merge into a valid CREATE_UNICODE_ENVIRONMENT block.
+    std::sort(s_Win32Env, s_Win32Env + env_count, Win32EnvEntryLess);
+  }
+
+  s_Win32EnvCount = env_count;
+}
+
+static size_t Utf8ToWideLen(const char* str, size_t byte_len)
+{
+  if (0 == byte_len)
+    return 0;
+  if (byte_len > size_t(INT_MAX))
+    Croak("environment variable string too large");
+  int needed = MultiByteToWideChar(CP_UTF8, 0, str, int(byte_len), NULL, 0);
+  if (needed <= 0)
+    Croak("failed measuring UTF-16 length for environment variable");
+  return size_t(needed);
+}
+
+static size_t CheckedAddSize(size_t a, size_t b)
+{
+  if (b > SIZE_MAX - a)
+    Croak("environment block size overflow");
+  return a + b;
+}
+
+ExecEnv* ExecCreateEnv(int env_count, const EnvVariable* env_vars)
+{
+  if (env_count <= 0)
+    return nullptr;
+
+  if (env_count > (1 << 20))
+    Croak("too many environment variables for child process");
+
+  size_t total_override_wchars = 0;
+  for (int i = 0; i < env_count; ++i)
+  {
+    total_override_wchars = CheckedAddSize(total_override_wchars, Utf8ToWideLen(env_vars[i].m_Name, strlen(env_vars[i].m_Name)));
+    total_override_wchars = CheckedAddSize(total_override_wchars, Utf8ToWideLen(env_vars[i].m_Value, strlen(env_vars[i].m_Value)));
+  }
+
+  const size_t items_bytes = size_t(env_count) * sizeof(Win32ChildEnvItem);
+  if (total_override_wchars > SIZE_MAX / sizeof(WCHAR))
+    Croak("environment scratch size overflow");
+  const size_t wide_bytes = total_override_wchars * sizeof(WCHAR);
+
+  void* scratch = malloc(CheckedAddSize(items_bytes, wide_bytes));
+  if (!scratch)
+    Croak("couldn't allocate scratch table for child environment");
+
+  Win32ChildEnvItem* items       = (Win32ChildEnvItem*) scratch;
+  WCHAR*             wide_cursor = (WCHAR*) ((char*) scratch + items_bytes);
+
+  for (int i = 0; i < env_count; ++i)
+  {
+    const size_t name_bytes  = strlen(env_vars[i].m_Name);
+    const size_t value_bytes = strlen(env_vars[i].m_Value);
+    const size_t name_wlen   = Utf8ToWideLen(env_vars[i].m_Name, name_bytes);
+    const size_t value_wlen  = Utf8ToWideLen(env_vars[i].m_Value, value_bytes);
+
+    WCHAR* wname = wide_cursor;
+    if (name_wlen > 0)
     {
-      if (!AppendEnvVar(env_block, block_size, &cursor, g_Win32Env[i].m_Name, g_Win32Env[i].m_NameLength, g_Win32Env[i].m_Value))
-        return false;
+      MultiByteToWideChar(CP_UTF8, 0, env_vars[i].m_Name, int(name_bytes), wname, int(name_wlen));
+      wide_cursor += name_wlen;
+    }
+
+    WCHAR* wvalue = wide_cursor;
+    if (value_wlen > 0)
+    {
+      MultiByteToWideChar(CP_UTF8, 0, env_vars[i].m_Value, int(value_bytes), wvalue, int(value_wlen));
+      wide_cursor += value_wlen;
+    }
+
+    items[i].m_Name     = wname;
+    items[i].m_Value    = wvalue;
+    items[i].m_NameLen  = name_wlen;
+    items[i].m_ValueLen = value_wlen;
+    items[i].m_Order    = i;
+  }
+
+  // Sort overrides in Windows' case-insensitive ordinal order and deduplicate
+  // (keeping the highest m_Order so the last value wins).
+  std::sort(items, items + env_count, Win32ChildEnvItemLess);
+
+  int unique_count = 0;
+  for (int i = 0; i < env_count; ++i)
+  {
+    if (unique_count > 0 &&
+        0 == CompareEnvNameWide(items[unique_count - 1].m_Name, items[unique_count - 1].m_NameLen,
+                                items[i].m_Name, items[i].m_NameLen))
+    {
+      items[unique_count - 1] = items[i];
+    }
+    else
+    {
+      items[unique_count++] = items[i];
     }
   }
 
-  // Loop through our env vars and emit those we didn't already push out.
-  for (int i = 0; i < env_count; ++i)
+  // Pass 1: compute exact UTF-16 output size via sorted two-way merge.
+  size_t total_wchars = 0;
+  size_t pi = 0;
+  int    oi = 0;
+  while (pi < s_Win32EnvCount && oi < unique_count)
   {
-    if (used_env[i])
-      continue;
-    if (!AppendEnvVar(env_block, block_size, &cursor, env_vars[i].m_Name, env_var_len[i], env_vars[i].m_Value))
-      return false;
+    int cmp = CompareEnvNameWide(s_Win32Env[pi].m_Entry, s_Win32Env[pi].m_NameLen,
+                                 items[oi].m_Name, items[oi].m_NameLen);
+    if (cmp < 0)
+    {
+      total_wchars = CheckedAddSize(total_wchars, s_Win32Env[pi].m_EntryLen);
+      ++pi;
+    }
+    else if (cmp > 0)
+    {
+      total_wchars = CheckedAddSize(total_wchars, items[oi].m_NameLen + 1 + items[oi].m_ValueLen + 1);
+      ++oi;
+    }
+    else
+    {
+      // Override replaces parent entry (and any duplicate parent entries with the same folded name).
+      total_wchars = CheckedAddSize(total_wchars, items[oi].m_NameLen + 1 + items[oi].m_ValueLen + 1);
+      ++pi;
+      while (pi < s_Win32EnvCount &&
+             0 == CompareEnvNameWide(s_Win32Env[pi].m_Entry, s_Win32Env[pi].m_NameLen,
+                                     items[oi].m_Name, items[oi].m_NameLen))
+        ++pi;
+      ++oi;
+    }
+  }
+  while (pi < s_Win32EnvCount)
+  {
+    total_wchars = CheckedAddSize(total_wchars, s_Win32Env[pi].m_EntryLen);
+    ++pi;
+  }
+  while (oi < unique_count)
+  {
+    total_wchars = CheckedAddSize(total_wchars, items[oi].m_NameLen + 1 + items[oi].m_ValueLen + 1);
+    ++oi;
   }
 
-  env_block[cursor++] = '\0';
-  env_block[cursor++] = '\0';
-  *out_env_block_length = cursor;
-  return true;
+  // Double-NUL terminator (an empty block needs two NULs).
+  const size_t block_wchars = total_wchars > 0 ? CheckedAddSize(total_wchars, 1) : 2;
+  const size_t header_bytes = (sizeof(ExecEnv) + sizeof(WCHAR) - 1) & ~(sizeof(WCHAR) - 1);
+  if (block_wchars > SIZE_MAX / sizeof(WCHAR))
+  {
+    free(scratch);
+    Croak("environment block size overflow");
+  }
+
+  ExecEnv* env = (ExecEnv*) malloc(CheckedAddSize(header_bytes, block_wchars * sizeof(WCHAR)));
+  if (!env)
+  {
+    free(scratch);
+    Croak("couldn't allocate environment for child process");
+  }
+
+  WCHAR* dst = (WCHAR*) ((char*) env + header_bytes);
+  env->m_WideBlock = dst;
+
+  auto emit_override = [&dst](const Win32ChildEnvItem& item) {
+    if (item.m_NameLen > 0)
+    {
+      memcpy(dst, item.m_Name, item.m_NameLen * sizeof(WCHAR));
+      dst += item.m_NameLen;
+    }
+    *dst++ = L'=';
+    if (item.m_ValueLen > 0)
+    {
+      memcpy(dst, item.m_Value, item.m_ValueLen * sizeof(WCHAR));
+      dst += item.m_ValueLen;
+    }
+    *dst++ = L'\0';
+  };
+
+  // Pass 2: emit sorted two-way merge into the single UTF-16 output block.
+  pi = 0;
+  oi = 0;
+  while (pi < s_Win32EnvCount && oi < unique_count)
+  {
+    int cmp = CompareEnvNameWide(s_Win32Env[pi].m_Entry, s_Win32Env[pi].m_NameLen,
+                                 items[oi].m_Name, items[oi].m_NameLen);
+    if (cmp < 0)
+    {
+      memcpy(dst, s_Win32Env[pi].m_Entry, s_Win32Env[pi].m_EntryLen * sizeof(WCHAR));
+      dst += s_Win32Env[pi].m_EntryLen;
+      ++pi;
+    }
+    else if (cmp > 0)
+    {
+      emit_override(items[oi]);
+      ++oi;
+    }
+    else
+    {
+      emit_override(items[oi]);
+      ++pi;
+      while (pi < s_Win32EnvCount &&
+             0 == CompareEnvNameWide(s_Win32Env[pi].m_Entry, s_Win32Env[pi].m_NameLen,
+                                     items[oi].m_Name, items[oi].m_NameLen))
+        ++pi;
+      ++oi;
+    }
+  }
+  while (pi < s_Win32EnvCount)
+  {
+    memcpy(dst, s_Win32Env[pi].m_Entry, s_Win32Env[pi].m_EntryLen * sizeof(WCHAR));
+    dst += s_Win32Env[pi].m_EntryLen;
+    ++pi;
+  }
+  while (oi < unique_count)
+  {
+    emit_override(items[oi]);
+    ++oi;
+  }
+
+  if (0 == total_wchars)
+    *dst++ = L'\0';
+  *dst++ = L'\0';
+
+  free(scratch);
+  return env;
+}
+
+void ExecDestroyEnv(ExecEnv* env)
+{
+  free(env);
 }
 
 static void
@@ -328,11 +520,9 @@ PrintLineToHandle(HANDLE h, const char *str)
    addition to whatever is already set, not replace everything.
  */
 
-static int Win32Spawn(int job_id, const char *cmd_line, const EnvVariable *env_vars, int env_count, const char *annotation, const char* echo_cmdline)
+static int Win32Spawn(int job_id, const char *cmd_line, const ExecEnv *env, const char *annotation, const char* echo_cmdline)
 {
   char buffer[8192];
-  char env_block[128*1024];
-  WCHAR env_block_wide[128 * 1024];
   HANDLE output_handle;
   STARTUPINFO sinfo;
   PROCESS_INFORMATION pinfo;
@@ -354,19 +544,6 @@ static int Win32Spawn(int job_id, const char *cmd_line, const EnvVariable *env_v
     }
   }
   MutexUnlock(&s_FdMutex);
-
-  size_t env_block_length = 0;
-  if (!MakeEnvBlock(env_block, sizeof(env_block) - 2, env_vars, env_count, &env_block_length))
-  {
-    fprintf(stderr, "%d: env block error; too big?\n", job_id);
-    return 1;
-  }
-
-  if (!MultiByteToWideChar(CP_UTF8, 0, env_block, (int) env_block_length, env_block_wide, int(sizeof(env_block_wide)/sizeof(WCHAR))))
-  {
-    fprintf(stderr, "%d: Failed converting environment block to wide char\n", job_id);
-    return 1;
-  }
 
   _snprintf(buffer, sizeof(buffer), "cmd.exe /c \"%s\"", cmd_line);
   buffer[sizeof(buffer)-1] = '\0';
@@ -390,8 +567,10 @@ static int Win32Spawn(int job_id, const char *cmd_line, const EnvVariable *env_v
   }
 
   DWORD result_code = 1;
+  DWORD creation_flags = CREATE_SUSPENDED | (env ? CREATE_UNICODE_ENVIRONMENT : 0);
+  LPVOID env_block = env ? (LPVOID) env->m_WideBlock : NULL;
 
-  if (CreateProcessA(NULL, buffer, NULL, NULL, TRUE, CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT, env_block_wide, NULL, &sinfo, &pinfo))
+  if (CreateProcessA(NULL, buffer, NULL, NULL, TRUE, creation_flags, env_block, NULL, &sinfo, &pinfo))
   {
     AssignProcessToJobObject(job_object, pinfo.hProcess);
     ResumeThread(pinfo.hThread);
@@ -437,6 +616,19 @@ ExecResult ExecuteProcess(
       const char*         cmd_line,
       int                 env_count,
       const EnvVariable*  env_vars,
+      int                 job_id,
+      int                 echo_cmdline,
+      const char*         annotation)
+{
+  ExecEnv* env = ExecCreateEnv(env_count, env_vars);
+  ExecResult result = ExecuteProcess(cmd_line, env, job_id, echo_cmdline, annotation);
+  ExecDestroyEnv(env);
+  return result;
+}
+
+ExecResult ExecuteProcess(
+      const char*         cmd_line,
+      const ExecEnv*      env,
       int                 job_id,
       int                 echo_cmdline,
       const char*         annotation)
@@ -545,7 +737,7 @@ ExecResult ExecuteProcess(
       _snprintf(new_cmd, sizeof(new_cmd), "%s %s%s", command_buf, option_buf, response_file);
       new_cmd[sizeof(new_cmd)-1] = '\0';
 
-      cmd_result = Win32Spawn(job_id, new_cmd, env_vars, env_count, annotation, echo_cmdline ? cmd_line : NULL);
+      cmd_result = Win32Spawn(job_id, new_cmd, env, annotation, echo_cmdline ? cmd_line : NULL);
 
       remove(response_file);
       result.m_ReturnCode = cmd_result;
@@ -570,7 +762,7 @@ ExecResult ExecuteProcess(
         }
       }
 
-      result.m_ReturnCode = Win32Spawn(job_id, new_cmd, env_vars, env_count, annotation, echo_cmdline ? cmd_line : NULL);
+      result.m_ReturnCode = Win32Spawn(job_id, new_cmd, env, annotation, echo_cmdline ? cmd_line : NULL);
       return result;
     }
   }
@@ -591,7 +783,7 @@ ExecResult ExecuteProcess(
       }
     }
 
-    result.m_ReturnCode = Win32Spawn(job_id, new_cmd, env_vars, env_count, annotation, echo_cmdline ? cmd_line : NULL);
+    result.m_ReturnCode = Win32Spawn(job_id, new_cmd, env, annotation, echo_cmdline ? cmd_line : NULL);
     return result;
   }
 }

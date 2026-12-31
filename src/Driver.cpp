@@ -5,6 +5,7 @@
 #include "Common.hpp"
 #include "DagData.hpp"
 #include "DagGenerator.hpp"
+#include "Exec.hpp"
 #include "FileInfo.hpp"
 #include "MemAllocLinear.hpp"
 #include "MemoryMappedFile.hpp"
@@ -117,7 +118,8 @@ static bool LoadFrozenData(const char* fn, MemoryMappedFile* result, const Froze
     // Reject files that were cut short (e.g. an interrupted write or a full
     // disk) - their header can look valid while the data it points to is
     // missing. See BinaryFileTrailer.
-    if (!BinaryFileIsComplete(mapping.m_Address, mapping.m_Size))
+    if (mapping.m_Size < sizeof(FrozenType) + sizeof(BinaryFileTrailer) ||
+        !BinaryFileIsComplete(mapping.m_Address, mapping.m_Size))
     {
       Log(kWarning, "%s: file is incomplete; ignoring it", fn);
       goto error;
@@ -709,6 +711,43 @@ BuildResult::Enum DriverBuild(Driver* self)
 
   Log(kDebug, "Max # expensive jobs: %d", max_expensive_count);
 
+  // Pre-materialize only the deduplicated environment blocks used by nodes in
+  // this build, once before worker threads start, so ExecuteProcess() does no
+  // per-launch environment merging or allocation.
+  const int env_block_count = dag->m_EnvBlocks.GetCount();
+  ExecEnv** env_blocks = env_block_count > 0 ? HeapAllocateArrayZeroed<ExecEnv*>(&self->m_Heap, env_block_count) : nullptr;
+  if (env_blocks)
+  {
+    MemAllocLinearScope env_scratch_scope(&self->m_Allocator);
+    int prepared_count = 0;
+    for (const NodeState& state : self->m_Nodes)
+    {
+      const int env_idx = state.m_MmapData->m_EnvBlockIndex;
+      if (env_idx >= 0)
+      {
+        CHECK(env_idx < env_block_count);
+        if (!env_blocks[env_idx])
+        {
+          const FrozenArray<EnvVarData>& vars = dag->m_EnvBlocks[env_idx].m_EnvVars;
+          const int var_count = vars.GetCount();
+          if (var_count > 0)
+          {
+            MemAllocLinearScope item_scope(&self->m_Allocator);
+            EnvVariable* items = LinearAllocateArray<EnvVariable>(&self->m_Allocator, var_count);
+            for (int i = 0; i < var_count; ++i)
+            {
+              items[i].m_Name  = vars[i].m_Name;
+              items[i].m_Value = vars[i].m_Value;
+            }
+            env_blocks[env_idx] = ExecCreateEnv(var_count, items);
+            ++prepared_count;
+          }
+        }
+      }
+    }
+    Log(kDebug, "Prepared %d/%d environment blocks for build", prepared_count, env_block_count);
+  }
+
   BuildQueueConfig queue_config;
   queue_config.m_Flags                   = 0;
   queue_config.m_Heap                    = &self->m_Heap;
@@ -723,6 +762,8 @@ BuildResult::Enum DriverBuild(Driver* self)
   queue_config.m_ShaDigestExtensionCount = dag->m_ShaExtensionHashes.GetCount();
   queue_config.m_ShaDigestExtensions     = dag->m_ShaExtensionHashes.GetArray();
   queue_config.m_MaxExpensiveCount       = max_expensive_count;
+  queue_config.m_EnvBlockCount           = env_block_count;
+  queue_config.m_EnvBlocks               = env_blocks;
 
   if (self->m_Options.m_Verbose)
   {
@@ -796,6 +837,13 @@ BuildResult::Enum DriverBuild(Driver* self)
   // Shut down build queue
   BuildQueueDestroy(&build_queue);
 
+  if (env_blocks)
+  {
+    for (int i = 0; i < env_block_count; ++i)
+      ExecDestroyEnv(env_blocks[i]);
+    HeapFree(&self->m_Heap, env_blocks);
+  }
+
   return build_result;
 }
 
@@ -815,13 +863,10 @@ bool DriverSaveScanCache(Driver* self)
   // Unmap the file so we can overwrite it (on Windows.)
   MmapFileDestroy(&self->m_ScanFile);
 
-  if (success)
-  {
-    success = RenameFile(self->m_DagData->m_ScanCacheFileNameTmp, self->m_DagData->m_ScanCacheFileName);
-  }
-  else
+  if (success && !RenameFile(self->m_DagData->m_ScanCacheFileNameTmp, self->m_DagData->m_ScanCacheFileName))
   {
     remove(self->m_DagData->m_ScanCacheFileNameTmp);
+    success = false;
   }
 
   return success;
@@ -1008,14 +1053,10 @@ bool DriverSaveBuildState(Driver* self)
 
   bool success = BinaryWriterFlush(&writer, self->m_DagData->m_StateFileNameTmp);
 
-  if (success)
-  {
-    // Commit atomically with a file rename.
-    success = RenameFile(self->m_DagData->m_StateFileNameTmp, self->m_DagData->m_StateFileName);
-  }
-  else
+  if (success && !RenameFile(self->m_DagData->m_StateFileNameTmp, self->m_DagData->m_StateFileName))
   {
     remove(self->m_DagData->m_StateFileNameTmp);
+    success = false;
   }
 
   BinaryWriterDestroy(&writer);

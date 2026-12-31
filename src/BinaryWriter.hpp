@@ -106,6 +106,7 @@ struct BinaryFileTrailer
   uint32_t m_Reserved;
   uint64_t m_FileSize;     // Size of the whole file, trailer included.
 };
+static_assert(sizeof(BinaryFileTrailer) == 16, "struct layout");
 
 // True if the size bytes at data are a complete file written by
 // BinaryWriterFlush().

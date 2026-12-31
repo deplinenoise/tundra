@@ -439,7 +439,7 @@ Config {
 
 Configs can use the same shortcut properties as units instead of spelling out
 environment variables in `Env`. Each appends to its environment variable, after
-the config's `Env`, and supports configuration filtering:
+the config's `Env` and before `ReplaceEnv`, and supports configuration filtering:
 
 [width="90%",cols="4,9",options="header"]
 |=============================================================================

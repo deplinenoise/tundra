@@ -184,6 +184,7 @@ static bool WriteNodes(
     BinarySegment* array2_seg,
     BinarySegment* str_seg,
     BinaryLocator scanner_ptrs[],
+    int env_block_count,
     MemAllocHeap* heap,
     HashTable<CommonStringRecord, kFlagCaseSensitive>* shared_strings,
     MemAllocLinear* scratch,
@@ -243,9 +244,9 @@ static bool WriteNodes(
     const JsonArrayValue *deps          = FindArrayValue(node, "Deps");
     const JsonArrayValue *inputs        = FindArrayValue(node, "Inputs");
     const JsonArrayValue *outputs       = FindArrayValue(node, "Outputs");
-    const JsonArrayValue *aux_outputs   = FindArrayValue(node, "AuxOutputs");
-    const JsonArrayValue *env_vars      = FindArrayValue(node, "Env");
-    const int             scanner_index = (int) FindIntValue(node, "ScannerIndex", -1);
+    const JsonArrayValue *aux_outputs     = FindArrayValue(node, "AuxOutputs");
+    const int64_t         env_block_index = FindIntValue(node, "EnvBlockIndex", -1);
+    const int             scanner_index   = (int) FindIntValue(node, "ScannerIndex", -1);
 
     WriteStringPtr(node_data_seg, str_seg, action);
     WriteStringPtr(node_data_seg, str_seg, preaction);
@@ -297,29 +298,16 @@ static bool WriteNodes(
     WriteFileArray(node_data_seg, array2_seg, str_seg, outputs);
     WriteFileArray(node_data_seg, array2_seg, str_seg, aux_outputs);
 
-    // Environment variables
-    if (env_vars && env_vars->m_Count > 0)
+    // Deduplicated environment block index (-1 if none)
+    if (env_block_index < -1 || env_block_index >= env_block_count)
     {
-      BinarySegmentAlign(array2_seg, 4);
-      BinarySegmentWriteInt32(node_data_seg, (int) env_vars->m_Count);
-      BinarySegmentWritePointer(node_data_seg, BinarySegmentPosition(array2_seg));
-      for (size_t i = 0, count = env_vars->m_Count; i < count; ++i)
-      {
-        const char* key = FindStringValue(env_vars->m_Values[i], "Key");
-        const char* value = FindStringValue(env_vars->m_Values[i], "Value");
-
-        if (!key || !value)
-          return false;
-
-        WriteCommonStringPtr(array2_seg, str_seg, key, shared_strings, scratch);
-        WriteCommonStringPtr(array2_seg, str_seg, value, shared_strings, scratch);
-      }
+      fprintf(stderr, "invalid EnvBlockIndex %lld (env block count %d)\n", (long long) env_block_index, env_block_count);
+      for (size_t k = 0; k < node_count; ++k)
+        BufferDestroy(&links[k].m_Links, heap);
+      HeapFree(heap, links);
+      return false;
     }
-    else
-    {
-      BinarySegmentWriteInt32(node_data_seg, 0);
-      BinarySegmentWriteNullPointer(node_data_seg);
-    }
+    BinarySegmentWriteInt32(node_data_seg, int32_t(env_block_index));
 
     if (-1 != scanner_index)
     {
@@ -594,6 +582,8 @@ static bool CompileDag(const JsonObjectValue* root, BinaryWriter* writer, MemAll
   const JsonArrayValue  *nodes         = FindArrayValue(root, "Nodes");
   const JsonArrayValue  *passes        = FindArrayValue(root, "Passes");
   const JsonArrayValue  *scanners      = FindArrayValue(root, "Scanners");
+  const JsonArrayValue  *env_blocks    = FindArrayValue(root, "EnvBlocks");
+  const int              env_block_count = env_blocks ? (int) env_blocks->m_Count : 0;
 
   if (EmptyArray(nodes))
   {
@@ -645,7 +635,7 @@ static bool CompileDag(const JsonObjectValue* root, BinaryWriter* writer, MemAll
   }
 
   // Write nodes.
-  if (!WriteNodes(nodes, main_seg, node_data_seg, aux_seg, str_seg, scanner_ptrs, heap, &shared_strings, scratch, guid_table, remap_table))
+  if (!WriteNodes(nodes, main_seg, node_data_seg, aux_seg, str_seg, scanner_ptrs, env_block_count, heap, &shared_strings, scratch, guid_table, remap_table))
     return false;
 
   // Write passes
@@ -657,6 +647,52 @@ static bool CompileDag(const JsonObjectValue* root, BinaryWriter* writer, MemAll
     if (!pass_name)
       return false;
     WriteStringPtr(aux_seg, str_seg, pass_name);
+  }
+
+  // Write deduplicated environment blocks
+  if (!EmptyArray(env_blocks))
+  {
+    BinarySegmentAlign(aux_seg, 4);
+    BinarySegmentWriteInt32(main_seg, (int) env_blocks->m_Count);
+    BinarySegmentWritePointer(main_seg, BinarySegmentPosition(aux_seg));
+    for (size_t i = 0, count = env_blocks->m_Count; i < count; ++i)
+    {
+      const JsonArrayValue* vars = env_blocks->m_Values[i]->AsArray();
+      if (!vars)
+      {
+        fprintf(stderr, "invalid EnvBlocks[%d] data\n", (int) i);
+        return false;
+      }
+
+      if (vars->m_Count > 0)
+      {
+        BinarySegmentAlign(aux2_seg, 4);
+        BinarySegmentWriteInt32(aux_seg, (int) vars->m_Count);
+        BinarySegmentWritePointer(aux_seg, BinarySegmentPosition(aux2_seg));
+        for (size_t vi = 0, vcount = vars->m_Count; vi < vcount; ++vi)
+        {
+          const char* key   = FindStringValue(vars->m_Values[vi], "Key");
+          const char* value = FindStringValue(vars->m_Values[vi], "Value");
+          if (!key || !value)
+          {
+            fprintf(stderr, "invalid EnvBlocks[%d][%d] data\n", (int) i, (int) vi);
+            return false;
+          }
+          WriteCommonStringPtr(aux2_seg, str_seg, key, &shared_strings, scratch);
+          WriteCommonStringPtr(aux2_seg, str_seg, value, &shared_strings, scratch);
+        }
+      }
+      else
+      {
+        BinarySegmentWriteInt32(aux_seg, 0);
+        BinarySegmentWriteNullPointer(aux_seg);
+      }
+    }
+  }
+  else
+  {
+    BinarySegmentWriteInt32(main_seg, 0);
+    BinarySegmentWriteNullPointer(main_seg);
   }
 
   // Write configs
@@ -953,21 +989,27 @@ static bool CreateDagFromJsonData(char* json_memory, const char* dag_fn)
         // Write to a temporary file and rename it into place, so an
         // interrupted write never leaves a partial DAG behind.
         char tmp_fn[kMaxPathLength];
-        snprintf(tmp_fn, sizeof tmp_fn, "%s.tmp", dag_fn);
-        tmp_fn[sizeof(tmp_fn) - 1] = '\0';
-
-        // BinaryWriterFlush() reports and removes a file it couldn't write.
-        result = BinaryWriterFlush(&writer, tmp_fn);
-
-        if (result && !RenameFile(tmp_fn, dag_fn))
+        int tmp_len = snprintf(tmp_fn, sizeof tmp_fn, "%s.tmp", dag_fn);
+        if (tmp_len < 0 || size_t(tmp_len) >= sizeof tmp_fn)
         {
-#if defined(TUNDRA_UNIX)
-          Log(kError, "couldn't rename %s to %s: %s", tmp_fn, dag_fn, strerror(errno));
-#else
-          Log(kError, "couldn't rename %s to %s", tmp_fn, dag_fn);
-#endif
-          remove(tmp_fn);
+          Log(kError, "path too long for temporary DAG file: %s", dag_fn);
           result = false;
+        }
+        else
+        {
+          // BinaryWriterFlush() reports and removes a file it couldn't write.
+          result = BinaryWriterFlush(&writer, tmp_fn);
+
+          if (result && !RenameFile(tmp_fn, dag_fn))
+          {
+#if defined(TUNDRA_UNIX)
+            Log(kError, "couldn't rename %s to %s: %s", tmp_fn, dag_fn, strerror(errno));
+#else
+            Log(kError, "couldn't rename %s to %s", tmp_fn, dag_fn);
+#endif
+            remove(tmp_fn);
+            result = false;
+          }
         }
       }
 

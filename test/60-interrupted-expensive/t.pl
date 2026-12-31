@@ -45,20 +45,20 @@ Build {
 		}
 	},
 	Units = function()
-		-- Holds the only expensive slot for a while, then fails if its input says so.
+		-- Holds the only expensive slot for a while on "fail", then fails; fast on "ok".
 		Job {
 			Name = "slow",
 			InputFile = "slow.input",
 			OutputFile = "\$(OBJECTDIR)/slow.output",
-			Action = "sleep 1 && grep -q ok \$(<) && cp \$(<) \$(@)",
+			Action = "if grep -q ok \$(<); then cp \$(<) \$(@); else sleep 1; exit 1; fi",
 			Expensive = true,
 		}
-		-- Delays "victim" so that "slow" is sure to hold the slot when "victim" is ready.
+		-- Delays "victim" on the failing build so "slow" holds the slot when "victim" is ready.
 		Job {
 			Name = "gate",
 			InputFile = "gate.input",
 			OutputFile = "\$(OBJECTDIR)/gate.output",
-			Action = "sleep 0.3 && cp \$(<) \$(@)",
+			Action = "if grep -q delay \$(<); then perl -e 'select(undef,undef,undef,0.3)'; fi && cp \$(<) \$(@)",
 		}
 		Job {
 			Name = "victim",
@@ -107,7 +107,7 @@ sub run_test() {
 
 		# "slow" fails while "victim" waits for the expensive slot.
 		update_file('slow.input', "fail\n");
-		update_file('gate.input', "gate 2\n");
+		update_file('gate.input', "delay 2\n");
 		update_file('victim.input', "victim two\n");
 		fail "build with failing job succeeded" if 0 == run_tundra_status();
 
