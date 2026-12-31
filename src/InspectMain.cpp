@@ -58,10 +58,17 @@ static void DumpDag(const DagData* data)
     for (const FrozenFileAndHash& f : node.m_AuxOutputFiles)
       printf("    %s (0x%08x)\n", f.m_Filename.Get(), f.m_FilenameHash);
 
-    printf("  environment:\n");
-    for (const EnvVarData& env : node.m_EnvVars)
+    if (node.m_EnvBlockIndex >= 0 && node.m_EnvBlockIndex < data->m_EnvBlocks.GetCount())
     {
-      printf("    %s = %s\n", env.m_Name.Get(), env.m_Value.Get());
+      printf("  environment (block %d):\n", node.m_EnvBlockIndex);
+      for (const EnvVarData& env : data->m_EnvBlocks[node.m_EnvBlockIndex].m_EnvVars)
+      {
+        printf("    %s = %s\n", env.m_Name.Get(), env.m_Value.Get());
+      }
+    }
+    else
+    {
+      printf("  environment: (none)\n");
     }
 
     if (const ScannerData* s = node.m_Scanner)
@@ -117,6 +124,16 @@ static void DumpDag(const DagData* data)
   for (const PassData& pass : data->m_Passes)
   {
     printf("  pass: %s\n", pass.m_PassName.Get());
+  }
+
+  printf("\nenv block count: %u\n", data->m_EnvBlocks.GetCount());
+  for (int i = 0; i < data->m_EnvBlocks.GetCount(); ++i)
+  {
+    printf("  block %d:\n", i);
+    for (const EnvVarData& env : data->m_EnvBlocks[i].m_EnvVars)
+    {
+      printf("    %s = %s\n", env.m_Name.Get(), env.m_Value.Get());
+    }
   }
 
   printf("\nconfig count: %d\n", data->m_ConfigCount);

@@ -25,102 +25,309 @@
 #include <stdlib.h>
 #include <libgen.h>
 #include <errno.h>
+
+// On macOS commands are started with posix_spawn() rather than fork() and
+// exec, because macOS has no call that closes every descriptor from 3 up
+// (see CloseInheritedDescriptors()), but posix_spawn() can do it with
+// POSIX_SPAWN_CLOEXEC_DEFAULT. Define T2_USE_POSIX_SPAWN to use this path
+// elsewhere; there it needs posix_spawn_file_actions_addclosefrom_np()
+// (glibc 2.34, FreeBSD 13.1).
+#if defined(TUNDRA_APPLE) && !defined(T2_USE_POSIX_SPAWN)
+#define T2_USE_POSIX_SPAWN 1
+#endif
+
+#if defined(T2_USE_POSIX_SPAWN)
 #include <spawn.h>
+#endif
 #if defined(TUNDRA_LINUX)
 #include <sys/syscall.h>
 #endif
-
-#include <algorithm>
 
 extern char** environ;
 
 namespace t2
 {
 
-// Compares a variable name with the name part of an environment entry
-// ("NAME=value"), ordering them as strcmp() would order the two names.
-static int CompareNameToEntry(const char* name, const char* entry)
+struct EnvHashSlot
 {
-	for (;; ++name, ++entry)
+	uint32_t m_Hash;  // 0 = empty; non-zero 32-bit DJB-2 hash of variable name
+	int      m_Index; // index into ChildEnvItem[]
+};
+
+struct ChildEnvItem
+{
+	const char* m_Name;
+	const char* m_Value;
+	size_t      m_NameLen;
+	size_t      m_ValueLen;
+	size_t      m_StringOffset;
+};
+
+// Compute non-zero 32-bit DJB-2 hash and length of a NUL-terminated variable name.
+static uint32_t HashEnvName(const char* name, size_t* out_len)
+{
+	const uint8_t* p = (const uint8_t*) name;
+	uint32_t hash = 5381;
+	while (uint8_t c = *p)
 	{
-		const bool name_end  = '\0' == *name;
-		const bool entry_end = '\0' == *entry || '=' == *entry;
-		if (name_end || entry_end)
-			return name_end == entry_end ? 0 : (name_end ? -1 : 1);
-		if (*name != *entry)
-			return (unsigned char) *name < (unsigned char) *entry ? -1 : 1;
+		hash = (hash * 33) + c;
+		++p;
+	}
+	*out_len = (size_t) (p - (const uint8_t*) name);
+	return hash ? hash : 1;
+}
+
+// Compute non-zero 32-bit DJB-2 hash and name length of an environ entry ("NAME=value").
+static uint32_t HashEnvironEntryName(const char* entry, size_t* out_len)
+{
+	const uint8_t* p = (const uint8_t*) entry;
+	uint32_t hash = 5381;
+	for (;;)
+	{
+		uint8_t c = *p;
+		if ('\0' == c || '=' == c)
+			break;
+		hash = (hash * 33) + c;
+		++p;
+	}
+	*out_len = (size_t) (p - (const uint8_t*) entry);
+	return hash ? hash : 1;
+}
+
+// True if environment entry "NAME=value" sets one of the variables in the hash table.
+static bool IsReplacedVariable(
+		const char*         entry,
+		const EnvHashSlot*  slots,
+		uint32_t            mask,
+		const ChildEnvItem* items)
+{
+	size_t name_len = 0;
+	const uint32_t hash = HashEnvironEntryName(entry, &name_len);
+
+	for (uint32_t pos = hash & mask; ; pos = (pos + 1) & mask)
+	{
+		const uint32_t slot_hash = slots[pos].m_Hash;
+		if (0 == slot_hash)
+			return false;
+		if (slot_hash == hash)
+		{
+			const ChildEnvItem& item = items[slots[pos].m_Index];
+			if (item.m_NameLen == name_len && 0 == memcmp(item.m_Name, entry, name_len))
+				return true;
+		}
 	}
 }
 
-// True if environment entry "NAME=value" sets one of the names, which are sorted.
-static bool IsReplacedVariable(const char* entry, const char* const* sorted_names, int count)
+struct ExecEnv
 {
-	int lo = 0, hi = count;
-	while (lo < hi)
-	{
-		int mid = lo + (hi - lo) / 2;
-		int c   = CompareNameToEntry(sorted_names[mid], entry);
-		if (0 == c)
-			return true;
-		if (c < 0)
-			lo = mid + 1;
-		else
-			hi = mid;
-	}
-	return false;
-}
+	char** m_Entries;
+};
+static_assert(sizeof(ExecEnv) % alignof(char*) == 0, "ExecEnv alignment");
 
-// Builds the environment for a child process: this process's environment,
-// with env_vars added or replaced. It is built before fork(), because the
-// child of a multithreaded process may only call async-signal-safe functions
-// until it execs - setenv() allocates, and would deadlock if another thread
-// held the allocator's lock when fork() was called.
+// Builds the environment for a child process: base_env with env_vars added or
+// replaced. Built before fork(), because the child of a multithreaded process
+// may only call async-signal-safe functions until it execs - setenv()
+// allocates, and would deadlock if another thread held the allocator's lock
+// when fork() was called.
 //
-// Returns a single malloc()ed block, for the caller to free(): the
-// NULL-terminated array of entries, followed by the "NAME=value" strings for
-// env_vars. Inherited entries point into this process's environment.
-static char** BuildChildEnvironment(int env_count, const EnvVariable* env_vars)
+// Returns a single malloc()ed block, for the caller to free(): header_bytes of
+// leading space, followed by the NULL-terminated char* array, followed by the
+// "NAME=value" strings for env_vars. Inherited entries point into base_env.
+// Returns nullptr when env_count <= 0, so the caller can pass environ directly.
+static void* BuildChildEnvironmentBlock(
+		char* const*       base_env,
+		int                env_count,
+		const EnvVariable* env_vars,
+		size_t             header_bytes)
 {
-	// Sort the names of env_vars, so that checking whether an inherited entry
-	// is replaced is a binary search rather than a pass over all of them.
-	const char** sorted_names = (const char**) alloca(env_count * sizeof(const char*));
-	for (int i = 0; i < env_count; ++i)
-		sorted_names[i] = env_vars[i].m_Name;
-	std::sort(sorted_names, sorted_names + env_count, [](const char* l, const char* r) { return strcmp(l, r) < 0; });
+	if (env_count <= 0)
+		return nullptr;
 
-	size_t entry_count  = env_count;
-	size_t string_bytes = 0;
+	if (env_count > (1 << 20))
+		Croak("too many environment variables for child process");
 
-	for (char** e = environ; e && *e; ++e)
+	// Index env_vars into a <= 50%-load open-addressed hash table so filtering
+	// base_env is O(1) per entry without sorting or binary-searching strings,
+	// and store name/value lengths + output offsets to copy with memcpy().
+	static const int      kStackItems = 64;
+	static const uint32_t kStackSlots = 128;
+	static_assert(kStackSlots == kStackItems * 2 && (kStackSlots & (kStackSlots - 1)) == 0,
+	              "kStackSlots must hold a <=50% load power-of-two table for kStackItems");
+
+	ChildEnvItem stack_items[kStackItems];
+	EnvHashSlot  stack_slots[kStackSlots];
+
+	const uint32_t table_size = NextPowerOfTwo(uint32_t(env_count) * 2);
+	const uint32_t mask       = table_size - 1;
+
+	ChildEnvItem* items        = stack_items;
+	EnvHashSlot*  slots        = stack_slots;
+	void*         heap_scratch = nullptr;
+
+	if (env_count > kStackItems)
 	{
-		if (!IsReplacedVariable(*e, sorted_names, env_count))
-			++entry_count;
+		const size_t items_bytes = size_t(env_count) * sizeof(ChildEnvItem);
+		const size_t slots_bytes = size_t(table_size) * sizeof(EnvHashSlot);
+		heap_scratch = malloc(items_bytes + slots_bytes);
+		if (!heap_scratch)
+			Croak("couldn't allocate scratch table for child environment");
+		items = (ChildEnvItem*) heap_scratch;
+		slots = (EnvHashSlot*) ((char*) heap_scratch + items_bytes);
 	}
 
+	memset(slots, 0, size_t(table_size) * sizeof(EnvHashSlot));
+
+	int unique_count = 0;
 	for (int i = 0; i < env_count; ++i)
-		string_bytes += strlen(env_vars[i].m_Name) + 1 + strlen(env_vars[i].m_Value) + 1;
-
-	char** entries = (char**) malloc((entry_count + 1) * sizeof(char*) + string_bytes);
-	if (!entries)
-		Croak("couldn't allocate environment for child process");
-
-	char** out     = entries;
-	char*  strings = (char*) (entries + entry_count + 1);
-
-	for (char** e = environ; e && *e; ++e)
 	{
-		if (!IsReplacedVariable(*e, sorted_names, env_count))
+		const char* name  = env_vars[i].m_Name;
+		const char* value = env_vars[i].m_Value;
+		size_t name_len = 0;
+		const uint32_t hash      = HashEnvName(name, &name_len);
+		const size_t   value_len = strlen(value);
+
+		for (uint32_t pos = hash & mask; ; pos = (pos + 1) & mask)
+		{
+			if (0 == slots[pos].m_Hash)
+			{
+				const int idx = unique_count++;
+				slots[pos].m_Hash         = hash;
+				slots[pos].m_Index        = idx;
+				items[idx].m_Name         = name;
+				items[idx].m_Value        = value;
+				items[idx].m_NameLen      = name_len;
+				items[idx].m_ValueLen     = value_len;
+				items[idx].m_StringOffset = 0;
+				break;
+			}
+			if (slots[pos].m_Hash == hash)
+			{
+				ChildEnvItem& existing = items[slots[pos].m_Index];
+				if (existing.m_NameLen == name_len && 0 == memcmp(existing.m_Name, name, name_len))
+				{
+					// Duplicate name: last value wins, matching setenv(..., overwrite=1).
+					existing.m_Value    = value;
+					existing.m_ValueLen = value_len;
+					break;
+				}
+			}
+		}
+	}
+
+	size_t string_bytes = 0;
+	for (int i = 0; i < unique_count; ++i)
+	{
+		items[i].m_StringOffset = string_bytes;
+		const size_t entry_bytes = items[i].m_NameLen + 1 + items[i].m_ValueLen + 1;
+		if (entry_bytes > SIZE_MAX - string_bytes)
+		{
+			free(heap_scratch);
+			Croak("environment strings too large for child process");
+		}
+		string_bytes += entry_bytes;
+	}
+
+	// Count inherited entries with a pointer-only scan, then filter in one pass.
+	size_t parent_count = 0;
+	for (char* const* e = base_env; e && *e; ++e)
+		++parent_count;
+
+	const size_t ptr_slots = parent_count + size_t(unique_count) + 1;
+	if (ptr_slots > (SIZE_MAX - header_bytes - string_bytes) / sizeof(char*))
+	{
+		free(heap_scratch);
+		Croak("environment block too large for child process");
+	}
+	void* block = malloc(header_bytes + ptr_slots * sizeof(char*) + string_bytes);
+	if (!block)
+	{
+		free(heap_scratch);
+		Croak("couldn't allocate environment for child process");
+	}
+
+	char** entries = (char**) ((char*) block + header_bytes);
+	char** out     = entries;
+	char*  strings = (char*) (entries + ptr_slots);
+
+	for (char* const* e = base_env; e && *e; ++e)
+	{
+		if (!IsReplacedVariable(*e, slots, mask, items))
 			*out++ = *e;
 	}
 
-	for (int i = 0; i < env_count; ++i)
+	for (int i = 0; i < unique_count; ++i)
 	{
-		*out++ = strings;
-		strings += sprintf(strings, "%s=%s", env_vars[i].m_Name, env_vars[i].m_Value) + 1;
+		const ChildEnvItem& item = items[i];
+		char* dst = strings + item.m_StringOffset;
+		*out++ = dst;
+		memcpy(dst, item.m_Name, item.m_NameLen);
+		dst[item.m_NameLen] = '=';
+		memcpy(dst + item.m_NameLen + 1, item.m_Value, item.m_ValueLen + 1);
 	}
 
 	*out = nullptr;
-	return entries;
+	free(heap_scratch);
+	return block;
+}
+
+ExecEnv* ExecCreateEnv(int env_count, const EnvVariable* env_vars)
+{
+	ExecEnv* env = (ExecEnv*) BuildChildEnvironmentBlock(environ, env_count, env_vars, sizeof(ExecEnv));
+	if (env)
+		env->m_Entries = (char**) (env + 1);
+	return env;
+}
+
+void ExecDestroyEnv(ExecEnv* env)
+{
+	free(env);
+}
+
+char** ExecBuildChildEnvironmentForTest(char* const* base_env, int env_count, const EnvVariable* env_vars)
+{
+	return (char**) BuildChildEnvironmentBlock(base_env, env_count, env_vars, 0);
+}
+
+// Moves a descriptor out of 0..2 so pipe ends never collide with
+// STDIN_FILENO / STDOUT_FILENO / STDERR_FILENO when tundra is started with
+// any standard descriptor closed. Zero syscalls in the common case (fd >= 3).
+static int MoveAboveStdio(int fd)
+{
+	if (fd >= 3)
+		return fd;
+	int moved = fcntl(fd, F_DUPFD, 3);
+	int saved = errno;
+	close(fd);
+	errno = saved;
+	return moved;
+}
+
+static bool CreatePipeAboveStdio(int fds[2])
+{
+	if (-1 == pipe(fds))
+		return false;
+
+	int r = MoveAboveStdio(fds[0]);
+	if (-1 == r)
+	{
+		int saved = errno;
+		close(fds[1]);
+		errno = saved;
+		return false;
+	}
+
+	int w = MoveAboveStdio(fds[1]);
+	if (-1 == w)
+	{
+		int saved = errno;
+		close(r);
+		errno = saved;
+		return false;
+	}
+
+	fds[0] = r;
+	fds[1] = w;
+	return true;
 }
 
 static void SetFdNonBlocking(int fd)
@@ -132,16 +339,6 @@ static void SetFdNonBlocking(int fd)
 	if (-1 == fcntl(fd, F_SETFL, flags))
 		CroakErrno("couldn't unblock fd %d", fd);
 }
-
-// On macOS commands are started with posix_spawn() rather than fork() and
-// exec, because macOS has no call that closes every descriptor from 3 up
-// (see CloseInheritedDescriptors()), but posix_spawn() can do it with
-// POSIX_SPAWN_CLOEXEC_DEFAULT. Define T2_USE_POSIX_SPAWN to use this path
-// elsewhere; there it needs posix_spawn_file_actions_addclosefrom_np()
-// (glibc 2.34, FreeBSD 13.1).
-#if defined(TUNDRA_APPLE) && !defined(T2_USE_POSIX_SPAWN)
-#define T2_USE_POSIX_SPAWN 1
-#endif
 
 #if defined(T2_USE_POSIX_SPAWN)
 // Starts "/bin/sh -c cmd_line" with stdout and stderr going to the given pipe
@@ -215,9 +412,14 @@ static bool CloseDescriptorsListedInProc()
 	/* Entries are struct linux_dirent64: d_ino (8 bytes), d_off (8),
 	 * d_reclen (2), d_type (1), then the NUL-terminated name. */
 	alignas(8) char buf[4096];
+	long count;
 	for (;;)
 	{
-		long count = syscall(SYS_getdents64, dir, buf, sizeof buf);
+		do
+		{
+			count = syscall(SYS_getdents64, dir, buf, sizeof buf);
+		} while (count < 0 && EINTR == errno);
+
 		if (count <= 0)
 			break;
 
@@ -225,6 +427,11 @@ static bool CloseDescriptorsListedInProc()
 		{
 			unsigned short reclen;
 			memcpy(&reclen, buf + offset + 16, sizeof reclen);
+			if (0 == reclen)
+			{
+				close(dir);
+				return false;
+			}
 			const char* name = buf + offset + 19;
 
 			int fd = 0;
@@ -249,28 +456,36 @@ static bool CloseDescriptorsListedInProc()
 	}
 
 	close(dir);
-	return true;
+	return 0 == count;
 }
+
+#if defined(SYS_close_range)
+static bool s_CloseRangeAvailable = false;
+#endif
 #endif
 
 static void CloseInheritedDescriptors(int fd_limit)
 {
 #if defined(TUNDRA_LINUX)
 #if defined(SYS_close_range)
-	if (0 == syscall(SYS_close_range, 3u, ~0u, 0u))
+	if (kExecCloseAuto == g_ExecCloseMode && 0 == syscall(SYS_close_range, 3u, ~0u, 0u))
 		return;
 #endif
 	/* close_range() is missing before Linux 5.9 (ENOSYS), and may be blocked
 	 * by a seccomp filter: close what /proc/self/fd lists instead. */
-	if (CloseDescriptorsListedInProc())
+	if (kExecCloseLoop != g_ExecCloseMode && CloseDescriptorsListedInProc())
 		return;
-#elif defined(TUNDRA_FREEBSD) || defined(__NetBSD__) || defined(__OpenBSD__)
-	closefrom(3);
-	return;
-#endif
 	/* Last resort (e.g. no /proc): close them one by one. */
 	for (int fd = 3; fd < fd_limit; ++fd)
 		close(fd);
+#elif defined(TUNDRA_FREEBSD) || defined(TUNDRA_NETBSD) || defined(TUNDRA_OPENBSD)
+	(void) fd_limit;
+	closefrom(3);
+#else
+	/* Last resort: close them one by one. */
+	for (int fd = 3; fd < fd_limit; ++fd)
+		close(fd);
+#endif
 }
 
 // How many descriptors CloseInheritedDescriptors() closes one by one: the
@@ -278,11 +493,45 @@ static void CloseInheritedDescriptors(int fd_limit)
 // start slowly. (Only used as a last resort, e.g. on Linux without /proc.)
 static int InheritedDescriptorLimit()
 {
+#if defined(TUNDRA_FREEBSD) || defined(TUNDRA_NETBSD) || defined(TUNDRA_OPENBSD)
+	return 0;
+#else
+#if defined(TUNDRA_LINUX) && defined(SYS_close_range)
+	if (kExecCloseAuto == g_ExecCloseMode && s_CloseRangeAvailable)
+		return 0;
+#endif
 	const int kMaxLimit = 65536;
 	struct rlimit lim;
 	if (0 == getrlimit(RLIMIT_NOFILE, &lim) && lim.rlim_cur != RLIM_INFINITY && lim.rlim_cur < rlim_t(kMaxLimit))
 		return int(lim.rlim_cur);
 	return kMaxLimit;
+#endif
+}
+
+int ExecInheritedDescriptorLimitForTest()
+{
+	return InheritedDescriptorLimit();
+}
+
+bool ExecCloseDescriptorsListedInProcForTest()
+{
+#if defined(TUNDRA_LINUX)
+	return CloseDescriptorsListedInProc();
+#else
+	return false;
+#endif
+}
+#endif
+
+#if defined(T2_USE_POSIX_SPAWN)
+int ExecInheritedDescriptorLimitForTest()
+{
+	return -1;
+}
+
+bool ExecCloseDescriptorsListedInProcForTest()
+{
+	return false;
 }
 #endif
 
@@ -292,10 +541,41 @@ static int DefaultPoll(struct pollfd* fds, int count, int timeout_ms)
 }
 
 ExecPollFunction g_ExecPoll = DefaultPoll;
+ExecCloseMode    g_ExecCloseMode = kExecCloseAuto;
+
+// Ensure descriptors 0..2 are occupied so concurrent pipe() calls in
+// ExecuteProcess() can never transiently land on stdin/stdout/stderr and race
+// with fork(), posix_spawn(), or TerminalIoEmit() on other threads.
+static void EnsureStdioDescriptorsOpen()
+{
+	for (int fd = 0; fd <= 2; ++fd)
+	{
+		if (-1 == fcntl(fd, F_GETFD) && EBADF == errno)
+		{
+			int devnull = open("/dev/null", fd == STDIN_FILENO ? O_RDONLY : O_WRONLY);
+			if (-1 != devnull && devnull != fd)
+			{
+				dup2(devnull, fd);
+				close(devnull);
+			}
+		}
+	}
+}
 
 void ExecInit(int thread_count)
 {
-	TerminalIoInit();
+	EnsureStdioDescriptorsOpen();
+#if !defined(T2_USE_POSIX_SPAWN) && defined(TUNDRA_LINUX) && defined(SYS_close_range)
+	// Probe whether close_range() is supported and allowed without closing
+	// anything: first > last yields EINVAL when supported, ENOSYS/EPERM otherwise.
+	s_CloseRangeAvailable = (-1 == syscall(SYS_close_range, 1u, 0u, 0u) && EINVAL == errno);
+#endif
+	static bool s_TerminalInitialized = false;
+	if (!s_TerminalInitialized)
+	{
+		TerminalIoInit();
+		s_TerminalInitialized = true;
+	}
 }
 
 enum ReadStatus
@@ -343,6 +623,20 @@ ExecuteProcess(
 		int echo_cmdline,
 		const char *annotation)
 {
+	ExecEnv* env = ExecCreateEnv(env_count, env_vars);
+	ExecResult result = ExecuteProcess(cmd_line, env, job_id, echo_cmdline, annotation);
+	ExecDestroyEnv(env);
+	return result;
+}
+
+ExecResult
+ExecuteProcess(
+		const char* cmd_line,
+		const ExecEnv *env,
+		int job_id,
+		int echo_cmdline,
+		const char *annotation)
+{
   ExecResult result;
 
   result.m_ReturnCode   = 1;
@@ -355,13 +649,13 @@ ExecuteProcess(
 	/* Create a pair of pipes to read back stdout, stderr */
 	int stdout_pipe[2], stderr_pipe[2];
 
-	if (-1 == pipe(stdout_pipe))
+	if (!CreatePipeAboveStdio(stdout_pipe))
 	{
 		perror("pipe failed");
 		return result;
 	}
 
-	if (-1 == pipe(stderr_pipe))
+	if (!CreatePipeAboveStdio(stderr_pipe))
 	{
 		perror("pipe failed");
 		close(stdout_pipe[0]);
@@ -369,10 +663,10 @@ ExecuteProcess(
 		return result;
 	}
 
-	char** child_env = BuildChildEnvironment(env_count, env_vars);
+	char** exec_env = env ? env->m_Entries : environ;
 
 #if defined(T2_USE_POSIX_SPAWN)
-	child = SpawnChild(cmd_line, child_env, stdout_pipe[pipe_write], stderr_pipe[pipe_write]);
+	child = SpawnChild(cmd_line, exec_env, stdout_pipe[pipe_write], stderr_pipe[pipe_write]);
 #else
 	const int fd_limit = InheritedDescriptorLimit();
 
@@ -405,7 +699,7 @@ ExecuteProcess(
 		sigfillset(&sigs);
 		sigprocmask(SIG_UNBLOCK, &sigs, 0);
 
-		execve("/bin/sh", (char **) args, child_env);
+		execve("/bin/sh", (char **) args, exec_env);
 
 		/* exec failed. Use _exit() rather than exit(): exit() would run this
 		 * process's atexit handlers and flush stdio buffers copied from the
@@ -413,9 +707,6 @@ ExecuteProcess(
 		_exit(127);
 	}
 #endif
-
-	/* The child has its own copy now (or, with posix_spawn(), is done with it). */
-	free(child_env);
 
 	if (-1 == child)
 	{

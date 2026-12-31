@@ -416,13 +416,11 @@ namespace t2
     int                echo_annotations = 0 != (queue->m_Config.m_Flags & BuildQueueConfig::kFlagEchoAnnotations);
     int                echo_cmdline = 0 != (queue->m_Config.m_Flags & BuildQueueConfig::kFlagEchoCommandLines);
 
-    // Repack frozen env to pointers on the stack.
-    int                env_count    = node_data->m_EnvVars.GetCount();
-    EnvVariable*       env_vars     = (EnvVariable*) alloca(env_count * sizeof(EnvVariable));
-    for (int i = 0; i < env_count; ++i)
+    const ExecEnv* env = nullptr;
+    if (node_data->m_EnvBlockIndex >= 0)
     {
-      env_vars[i].m_Name  = node_data->m_EnvVars[i].m_Name;
-      env_vars[i].m_Value = node_data->m_EnvVars[i].m_Value;
+      CHECK(node_data->m_EnvBlockIndex < queue->m_Config.m_EnvBlockCount);
+      env = queue->m_Config.m_EnvBlocks[node_data->m_EnvBlockIndex];
     }
 
     for (const FrozenFileAndHash& output_file : node_data->m_OutputFiles)
@@ -456,7 +454,7 @@ namespace t2
       Log(kSpam, "Launching pre-action process");
       TimingScope timing_scope(&g_Stats.m_ExecCount, &g_Stats.m_ExecTimeCycles);
       ProfilerScope prof_scope("Pre-build", job_id);
-      result = ExecuteProcess(pre_cmd_line, env_count, env_vars, job_id, echo_cmdline, echo_annotations ? "(pre-build command)" : nullptr);
+      result = ExecuteProcess(pre_cmd_line, env, job_id, echo_cmdline, echo_annotations ? "(pre-build command)" : nullptr);
       Log(kSpam, "Process return code %d", result.m_ReturnCode);
     }
 
@@ -465,7 +463,7 @@ namespace t2
       Log(kSpam, "Launching process");
       TimingScope timing_scope(&g_Stats.m_ExecCount, &g_Stats.m_ExecTimeCycles);
       ProfilerScope prof_scope(annotation, job_id);
-      result = ExecuteProcess(cmd_line, env_count, env_vars, job_id, echo_cmdline, echo_annotations ? annotation : nullptr);
+      result = ExecuteProcess(cmd_line, env, job_id, echo_cmdline, echo_annotations ? annotation : nullptr);
       Log(kSpam, "Process return code %d", result.m_ReturnCode);
     }
 

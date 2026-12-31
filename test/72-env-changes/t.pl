@@ -103,5 +103,71 @@ deftest {
 			build_with {}, "unset/unset/unset/unset/unset/unset", undef;
 			build_with { TUNDRA_LUA_TRACEBACK => "1" }, "unset/unset/unset/unset/unset/unset", undef;
 		}),
+		"Deduplicated EnvBlocks apply per-node external env vars" => sub {
+			my $dag_test = <<'EOF';
+local native = require 'tundra.native'
+Build {
+	Configs = {
+		Config { Name = "foo-bar", SupportedHosts = { native.host_platform } },
+	},
+	Units = function()
+		DefRule {
+			Name = "DumpEnv",
+			Command = native.host_platform == 'windows'
+				and "echo %T2_BLK_A%:%T2_BLK_B%>$(@)"
+				or "echo \"$T2_BLK_A:$T2_BLK_B\" > $(@)",
+			Blueprint = {
+				Name = { Type = "string", Required = true },
+				Tag  = { Type = "string", Required = true },
+				EnvA = { Type = "string" },
+				EnvB = { Type = "string" },
+			},
+			Setup = function(env, data)
+				if data.EnvA then env:set_external_env_var("T2_BLK_A", data.EnvA) end
+				if data.EnvB then env:set_external_env_var("T2_BLK_B", data.EnvB) end
+				return {
+					InputFiles = { "in.txt" },
+					OutputFiles = { "$(OBJECTDIR)/" .. data.Tag .. ".txt" },
+				}
+			end,
+		}
+		-- Two distinct env tables with identical contents must deduplicate to one EnvBlock.
+		DumpEnv { Name = "n1", Tag = "n1", EnvA = "alpha", EnvB = "beta" }
+		DumpEnv { Name = "n2", Tag = "n2", EnvA = "alpha", EnvB = "beta" }
+		-- A different env set gets a second EnvBlock.
+		DumpEnv { Name = "n3", Tag = "n3", EnvA = "gamma", EnvB = "delta" }
+		-- No external env vars -> no EnvBlock.
+		DumpEnv { Name = "n4", Tag = "n4" }
+		Default "n1"
+		Default "n2"
+		Default "n3"
+		Default "n4"
+	end,
+}
+EOF
+			with_sandbox({ "tundra.lua" => $dag_test, "in.txt" => "x\n" }, sub {
+				local %ENV = %ENV;
+				$ENV{T2_BLK_A} = "parent_a";
+				delete $ENV{T2_BLK_B};
+				my $output = `$TundraTest::tundra_path -C $TundraTest::testdir foo-bar 2>&1`;
+				fail "tundra failed ($?):\n$output" unless 0 == $?;
+				expect_contents "t2-output/foo-bar-debug-default/n1.txt", "alpha:beta\n";
+				expect_contents "t2-output/foo-bar-debug-default/n2.txt", "alpha:beta\n";
+				expect_contents "t2-output/foo-bar-debug-default/n3.txt", "gamma:delta\n";
+				expect_contents "t2-output/foo-bar-debug-default/n4.txt", "parent_a:\n";
+
+				# Verify t2-inspect reports exactly 2 deduplicated env blocks (n1+n2 share one, n3 has one, n4 has none).
+				my ($vol, $dir, $file) = File::Spec->splitpath($TundraTest::tundra_path);
+				my $exe_suffix = ($file =~ /(\.[^.]+)$/) ? $1 : "";
+				my $inspect = ($vol eq "" && $dir eq "")
+					? "t2-inspect$exe_suffix"
+					: File::Spec->catpath($vol, $dir, "t2-inspect$exe_suffix");
+				my $dag_file = File::Spec->catfile($TundraTest::testdir, ".tundra2.dag");
+				my $dump = `"$inspect" "$dag_file" 2>&1`;
+				fail "t2-inspect failed ($?):\n$dump" unless 0 == $?;
+				fail "expected 'env block count: 2' in t2-inspect output:\n$dump"
+					unless $dump =~ /env block count: 2\b/;
+			});
+		},
 	],
 };
