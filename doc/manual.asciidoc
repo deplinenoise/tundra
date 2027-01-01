@@ -1673,9 +1673,9 @@ the following toolset types can be created:
 [width="90%",cols="2,4,5,3",options="header"]
 |=============================================================================
 |Language     |Base toolset         |Unit driver                | Examples
-|Assembly     |`generic-asm.lua`    |`tundra.nodegen.native`    | `yasm`
-|C and C++    |`generic-cpp.lua`    |`tundra.nodegen.native`    | `gcc`, `msvc`
-|.NET         |`generic-dotnet.lua` |`tundra.nodegen.dotnet`    | `mono`, `dotnet`
+|Assembly     |`generic-asm.lua`    |`tundra.syntax.native`    | `yasm`
+|C and C++    |`generic-cpp.lua`    |`tundra.syntax.native`    | `gcc`, `msvc`
+|.NET         |`generic-dotnet.lua` |`tundra.syntax.dotnet`    | `mono`, `dotnet`
 |=============================================================================
 
 Toolset creation typically involves deriving from a base toolset script that
@@ -1825,18 +1825,20 @@ involved and the instance being generated; see <<build-script-errors>>.
 
 === Adding unit extensions
 
-Unit extensions hook capture data during parsing which can later be transformed
+Unit extensions capture data during parsing which can later be transformed
 into DAG nodes for building. These are more complex than `DefRule` invocations,
-but can do anything.
+but can do anything. See `examples/custom-unit` for a complete working example.
 
-To create one, start with this template script:
+To create one, start with this template script (place it in a directory listed
+in `ScriptDirs`, then `require` it from `units.lua`):
 
 .Unit Script Template
 [source,lua]
 -------------------------------------------------------------------------------
 module(..., package.seeall)
 
-local nodegen = require "tundra.nodegen"
+local nodegen  = require "tundra.nodegen"
+local depgraph = require "tundra.depgraph"
 
 -- Create a metatable for this evaluator
 local _mt = nodegen.create_eval_subclass {}
@@ -1844,38 +1846,45 @@ local _mt = nodegen.create_eval_subclass {}
 -- Describe the syntactic form of the unit. This describes the data that is
 -- passed into create_dag below after checking.
 local blueprint = {
-    Bar = {
+    Name = {
         Type = "string",
-        Help = "The all-important Bar string",
-        Required = true
+        Help = "Unit name",
+        Required = true,
     },
     Sources = {
         Type = "source_list",
         Help = "List of sources",
-        Required = true
+        Required = true,
+        ExtensionKey = "MY_SUFFIXES",
+    },
+    Target = {
+        Type = "string",
+        Help = "Output file path",
+        Required = true,
     },
     Frob = {
         Type = "filter_table",
-        Help = "Optional bag of data"
+        Help = "Optional bag of data",
     },
-    -- ...
 }
 
 -- This function will be called once for every invocation, for each
 -- configuration in the build.
 --
--- env - The unit's private environment
+-- env  - The unit's private environment
 -- data - Transformed invocation data according to blueprint
 -- deps - Dependencies picked up through invocation
 --        (e.g. nested build jobs from sources and such)
 function _mt:create_dag(env, data, deps)
-    return env:make_node {
-        Label = "Foo $(@)",
-        Action = "$(MYACTION)",
-        Inputs = ...,
-        Outputs = ...,
-        ImplicitInputs = ...,
-        Dependencies = deps,
+    return depgraph.make_node {
+        Env            = env,
+        Pass           = data.Pass,
+        Label          = "Foo $(@)",
+        Action         = "$(MYACTION)",
+        InputFiles     = data.Sources,
+        OutputFiles    = { data.Target },
+        ImplicitInputs = nil,
+        Dependencies   = deps,
     }
 end
 
@@ -1955,7 +1964,7 @@ Data is transformed before being passed to the `create_dag` function:
   producing these files, they will appear in the `deps` parameter.
 - `pass` data becomes a guaranteed valid pass object, or `nil` meaning the
   default pass. This is intended so you can just send it straight through to
-  `env:make_node`.
+  `depgraph.make_node`.
 - `depends` data is transformed into a list of unit data references.
 
 The new unit we have defined above can now be used like this wherever a unit is
@@ -1966,11 +1975,65 @@ called for:
 -------------------------------------------------------------------------------
 
 local f = Foo {
-    Bar = "meh",
+    Name = "my-foo",
+    Target = "$(OBJECTDIR)/my-foo.out",
     Sources = { ... },
     -- ...
 }
 
 -------------------------------------------------------------------------------
+
+==== `depgraph.make_node` parameters and `$(<)` / `$(@)` expansion
+
+`depgraph.make_node` creates a single build action node in the DAG. It accepts
+a table with these fields:
+
+[width="90%",cols="4,9",options="header"]
+|=============================================================================
+|Key                  |Description
+|`Env`                |Required. The unit's `environment` object
+|`Label`              |Annotation printed while building (defaults to `"?"`)
+|`Pass`               |Pass object (e.g. `data.Pass`), or `nil` for the default pass
+|`Action`             |Shell command to run (omit or `nil` for a grouping/dummy node with no outputs)
+|`PreAction`          |Optional shell command run before `Action`
+|`InputFiles`         |List of tracked input file names; expanded into `$(<)`
+|`InputFilesUntracked`|List of untracked input file names appended to `$(<)`
+|`ImplicitInputs`     |List of tracked input files not included in `$(<)` (e.g. generator scripts)
+|`OutputFiles`        |List of primary output file names; expanded into `$(@)`
+|`AuxOutputFiles`     |List of auxiliary output files (e.g. `.pdb`) not included in `$(@)`
+|`Dependencies`       |List of DAG node dependencies
+|`Scanner`            |Optional header/include scanner from `tundra.scanner`
+|`OverwriteOutputs`   |If `false`, delete existing outputs before running `Action` (defaults to `true`)
+|`Precious`           |If `true`, keep existing outputs if `Action` fails (defaults to `false`)
+|`Expensive`          |If `true`, count this action against `Options.MaxExpensiveJobs`
+|=============================================================================
+
+Inside `Action`, `PreAction`, `AuxOutputFiles`, and `Label` (as well as
+`DefRule`'s `Command` and `Annotation`), `depgraph.make_node` defines two
+special per-node variables:
+
+- `$(<)` expands to the node's `InputFiles` (followed by
+  `InputFilesUntracked`), excluding `ImplicitInputs`.
+- `$(@)` expands to the node's `OutputFiles`, excluding `AuxOutputFiles`.
+
+In `Action`, `PreAction`, and `AuxOutputFiles`, paths in `$(<)` and `$(@)` are
+expanded to full paths and double-quoted when they contain spaces. In `Label`,
+they expand to unquoted normalized paths as given. Both support 1-based
+indexing (such as `$(<:[1])`, `$(@:[1])`, `$(@:[2])`) and standard variable
+modifiers (such as `$(@:b)` for backslashes, `$(@:B)` to drop the file
+extension, or `$(@:F)` for the filename without directory). They are only bound
+during `depgraph.make_node` interpolation and are not available when calling
+`env:interpolate()` directly.
+
+==== Sharing config-invariant nodes in a custom unit extension
+
+`DefRule` supports `ConfigInvariant = true` out of the box. In a custom unit
+extension, `create_dag` is called once per configuration/variant tuple; to
+share a single DAG node across configurations when its inputs and outputs do
+not depend on the configuration, cache the created node in a module-level table
+keyed on the interpolated and normalized inputs and outputs (for example using
+`native.digest_guid` on the concatenated paths; see `examples/custom-unit`).
+Make sure the output path uses `$(OBJECTROOT)` rather than `$(OBJECTDIR)` so
+all configurations refer to the same output file.
 
 // vim: set syntax=asciidoc ts=4 expandtab
