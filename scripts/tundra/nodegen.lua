@@ -9,6 +9,7 @@ local native    = require "tundra.native"
 local errors    = require "tundra.errors"
 
 local validators -- defined below
+local config_matches -- defined below
 
 local ide_backend = nil
 
@@ -509,7 +510,8 @@ function _nodegen:configure_env(env, deps)
   local decl = self.Decl
 
   for _, dep_obj in util.nil_ipairs(deps) do
-    local data = dep_obj.Decl.Propagate
+    local active = (build_id:len() == 0) or config_matches(dep_obj.Decl.Config, build_id)
+    local data = active and dep_obj.Decl.Propagate or nil
     if data then
       propagate_blocks[#propagate_blocks + 1] = data
     end
@@ -557,13 +559,17 @@ function _nodegen:configure_env(env, deps)
     replace_bindings(k, v)
   end
 
+  -- Apply ReplaceEnv from deeper dependencies first so closer dependencies win,
+  -- then append Env additions in dependent-first order.
+  for i = #propagate_blocks, 1, -1 do
+    for k, v in util.nil_pairs(propagate_blocks[i].ReplaceEnv) do
+      replace_bindings(k, v)
+    end
+  end
+
   for _, block in util.nil_ipairs(propagate_blocks) do
     for k, v in util.nil_pairs(block.Env) do
       push_bindings(k, v)
-    end
-
-    for k, v in util.nil_pairs(block.ReplaceEnv) do
-      replace_bindings(k, v)
     end
   end
 end
@@ -743,6 +749,54 @@ local function resolve_dependencies(unit, raw_deps, env)
   end)
 end
 
+-- Expand direct dependencies transitively through units matching should_recurse
+-- (by default, units with PropagatesDepends = true: StaticLibrary, ObjGroup,
+-- ExternalLibrary). Returns unique units in topological order (dependents before
+-- their dependencies, preserving declared order where unconstrained) so linkers
+-- receive libraries in dependency order and diamond dependencies appear once.
+-- O(V + E) in the reachable dependency subgraph of root_unit.
+function expand_dependencies(root_unit, direct_deps, env, should_recurse)
+  local build_id = env:get('BUILD_ID')
+  local state = {} -- [unit] = 1 (visiting) | 2 (visited)
+  local postorder = {}
+
+  state[root_unit] = 1
+
+  local function visit(u)
+    local st = state[u]
+    if st == 2 then
+      return
+    elseif st == 1 then
+      decl_error(root_unit, "Depends", "dependency cycle involving %s", unit_label(u))
+    end
+
+    state[u] = 1
+
+    local active = (build_id:len() == 0) or config_matches(u.Decl.Config, build_id)
+    local recurse = should_recurse and should_recurse(u) or (not should_recurse and u.PropagatesDepends)
+    if active and recurse and u.Decl.Depends then
+      local child_deps = resolve_dependencies(u, u.Decl.Depends, env)
+      -- Visit children in reverse so reversing postorder preserves declared order.
+      for i = #child_deps, 1, -1 do
+        visit(child_deps[i])
+      end
+    end
+
+    state[u] = 2
+    postorder[#postorder + 1] = u
+  end
+
+  for i = #direct_deps, 1, -1 do
+    visit(direct_deps[i])
+  end
+
+  local result = {}
+  for i = #postorder, 1, -1 do
+    result[#result + 1] = postorder[i]
+  end
+  return result
+end
+
 local function x_pass(self, name, info, value, env, out_deps)
     return resolve_pass(value)
 end
@@ -791,7 +845,7 @@ function get_pass(self, name)
 
 end
 
-local function config_matches(pattern, build_id)
+function config_matches(pattern, build_id)
   local ptype = type(pattern)
   if ptype == "nil" then
     return true
@@ -838,9 +892,14 @@ local function make_unit_env(unit)
 end
 
 local anon_count = 1
+local dag_in_progress = {}
 function _nodegen:get_dag(parent_env)
   local build_id = parent_env:get('BUILD_ID')
   local dag = self.DagCache[build_id]
+
+  if dag == dag_in_progress then
+    decl_error(self, "Depends", "dependency cycle involving %s", unit_label(self))
+  end
 
   if not dag then
     if build_id:len() > 0 and not config_matches(self.Decl.Config, build_id) then
@@ -860,6 +919,7 @@ function _nodegen:get_dag(parent_env)
         Label = name,
       }
     else
+      self.DagCache[build_id] = dag_in_progress
       local unit_env = make_unit_env(self)
 
       if self.Decl.Name then
@@ -867,8 +927,10 @@ function _nodegen:get_dag(parent_env)
       end
 
       local function do_it()
-        -- Before accessing the unit's dependencies, resolve them via filtering.
-        local deps = resolve_dependencies(self, self.Decl.Depends, unit_env)
+        -- Before accessing the unit's dependencies, resolve them via filtering
+        -- and expand transitive dependencies in topological order.
+        local direct_deps = resolve_dependencies(self, self.Decl.Depends, unit_env)
+        local deps = expand_dependencies(self, direct_deps, unit_env)
 
         self:configure_env(unit_env, deps)
         self:customize_env(unit_env, self.Decl, deps)
@@ -876,6 +938,7 @@ function _nodegen:get_dag(parent_env)
         local input_data, input_deps = self:create_input_data(unit_env, parent_env)
         -- Copy over dependencies which have been pre-resolved
         input_data.Depends = deps
+        input_data.DirectDepends = direct_deps
 
         for _, dep in util.nil_ipairs(deps) do
           input_deps[#input_deps + 1] = dep:get_dag(parent_env)
@@ -890,6 +953,7 @@ function _nodegen:get_dag(parent_env)
 
       local success, result = xpcall(do_it, errors.handler)
       if not success then
+        self.DagCache[build_id] = nil
         -- Errors without a site of their own are reported against the
         -- unit's declaration; the context lines show the chain of units.
         errors.add_context(result, self.DeclSite, "while generating %s (declared at %s)",
