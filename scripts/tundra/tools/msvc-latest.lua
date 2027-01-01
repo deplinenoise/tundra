@@ -8,14 +8,14 @@ module(..., package.seeall)
 --
 -- This will be the value for the VSINSTALLDIR environment variable.
 --
--- Since it is possible to install any combination of Visual Studio products 
+-- Since it is possible to install any combination of Visual Studio products
 -- we have to check all of them. The first product with a VC tools version
 -- will be used unless you ask for a specific product and/or VC tools version.
 --
 -- The VsDevCmd.bat script is used to initialize the Developer Command Prompt for VS.
 -- It will unconditionally call the bat files inside "%VSINSTALLDIR%\Common7\Tools\vsdevcmd\core"
 -- followed by "%VSINSTALLDIR%\Common7\Tools\vsdevcmd\ext" unless run with -no_ext.
--- 
+--
 -- The only two bat files that we care about are:
 --   "%VSINSTALLDIR%\Common7\Tools\vsdevcmd\core\winsdk.bat"
 --   "%VSINSTALLDIR%\Common7\Tools\vsdevcmd\ext\vcvars.bat"
@@ -26,17 +26,29 @@ local native = require "tundra.native"
 local native_path = require "tundra.native.path"
 
 -- Note that while Community, Professional and Enterprise products are installed
--- in C:\Program Files while BuildTools are always installed in C:\Program Files (x86)
-local vs_default_path = "C:\\Program Files (x86)\\Microsoft Visual Studio"
+-- in C:\Program Files BuildTools are always installed in C:\Program Files (x86)
+local vs_x86_path = "C:\\Program Files (x86)\\Microsoft Visual Studio"
 
--- Add new Visual Studio versions here and update vs_default_version
-local vs_default_paths = {
-  ["2017"] = vs_default_path,
-  ["2019"] = vs_default_path,
-  ["2022"] = "C:\\Program Files\\Microsoft Visual Studio"
+local vs_new_path = "C:\\Program Files\\Microsoft Visual Studio"
+
+-- Older Visual Studio versions use vs_x86_path, unmapped defaults to new path
+-- and produce warning about being "untested", keep this table up to date to
+-- silence that warning
+local vs_paths = {
+  ["2017"] = vs_x86_path,
+  ["2019"] = vs_x86_path,
+  ["2022"] = vs_new_path,
+  ["2026"] = vs_new_path,
 }
 
-local vs_default_version = "2022"
+-- Starting with Visual Studio 2026 the directory structure changed again, this
+-- table is used to map marketed product versions to correct directory, unmapped
+-- versions default to whatever version was requested
+local vs_versions = {
+  ["2026"] = "18",
+}
+
+local vs_default_version = "2026"
 
 local vs_products = {
   "BuildTools", -- default
@@ -140,24 +152,24 @@ local function find_winsdk(target_winsdk_version, app_platform)
               " or change the app platform to UWP")
   end
 
-  return winsdk_dir, winsdk_versions[#winsdk_versions] -- latest 
+  return winsdk_dir, winsdk_versions[#winsdk_versions] -- latest
 end
 
 local function find_vc_tools(vs_path, vs_version, vs_product, target_vc_tools_version, search_set)
   if vs_path == nil then
     if vs_product == "BuildTools" then
-      vs_path = vs_default_path
+      vs_path = vs_x86_path
     else
-      vs_path = vs_default_paths[vs_version] or vs_default_paths[vs_default_version]
+      vs_path = vs_paths[vs_version] or vs_new_path
     end
   end
 
   -- file:///C:/Program%20Files%20(x86)/Microsoft%20Visual%20Studio/2022/BuildTools/Common7/Tools/vsdevcmd/ext/vcvars.bat#L729
 
-  -- we ignore Microsoft.VCToolsVersion.v143.default.txt and use Microsoft.VCToolsVersion.default.txt 
+  -- we ignore Microsoft.VCToolsVersion.v143.default.txt and use Microsoft.VCToolsVersion.default.txt
   -- unless a specific VC tools version was requested
 
-  local vs_install_dir = native_path.join(vs_path, vs_version .. "\\" .. vs_product)
+  local vs_install_dir = native_path.join(vs_path, (vs_versions[vs_version] or vs_version) .. "\\" .. vs_product)
   local vc_install_dir = native_path.join(vs_install_dir, "VC")
   local vc_tools_version = nil
 
@@ -204,7 +216,7 @@ function apply(env, options, extra)
   local target_vc_tools_version = options.VcToolsVersion -- Visual C++ tools version
   local atl_mfc = options.AtlMfc or false
 
-  if vs_default_paths[vs_version] == nil then
+  if vs_paths[vs_version] == nil then
     print("Warning: Visual Studio " .. vs_version .. " has not been tested and might not work out of the box")
   end
 
@@ -259,16 +271,14 @@ function apply(env, options, extra)
   -- If product is unspecified search for a suitable product
   if vs_product == nil then
     for _, product in pairs(vs_products) do
-      vs_install_dir, vc_install_dir, vc_tools_version = find_vc_tools(vs_path, vs_version, product,
-          target_vc_tools_version, search_set)
+      vs_install_dir, vc_install_dir, vc_tools_version = find_vc_tools(vs_path, vs_version, product, target_vc_tools_version, search_set)
       if vc_tools_version ~= nil then
         vs_product = product
         break
       end
     end
   else
-    vs_install_dir, vc_install_dir, vc_tools_version = find_vc_tools(vs_path, vs_version, vs_product,
-        target_vc_tools_version, search_set)
+    vs_install_dir, vc_install_dir, vc_tools_version = find_vc_tools(vs_path, vs_version, vs_product, target_vc_tools_version, search_set)
   end
 
   if vc_tools_version == nil then
@@ -279,12 +289,12 @@ function apply(env, options, extra)
       vc_product_version_disclaimer =
           "Note that a specific version of the Visual C++ tools has been requested. Remove the setting VcToolsVersion if this was undesirable\n"
     end
-    local vs_default_path = vs_default_paths[vs_default_version]:gsub("\\", "\\\\")
+    local vs_x86_path = vs_paths[vs_default_version]:gsub("\\", "\\\\")
     error(vc_product .. " not found\n\n" .. "  Cannot find " .. vc_product ..
               " in any of the following locations:\n    " .. table.concat(search_set, "\n    ") ..
               "\n\n  Check that 'Desktop development with C++' is installed together with the product version in Visual Studio Installer\n\n" ..
               "  If you want to use a specific version of Visual Studio you can try setting Path, Version and Product like this:\n\n" ..
-              "  Tools = {\n    { \"msvc-vs-latest\", Path = \"" .. vs_default_path .. "\", Version = \"" ..
+              "  Tools = {\n    { \"msvc-vs-latest\", Path = \"" .. vs_x86_path .. "\", Version = \"" ..
               vs_default_version .. "\", Product = \"" .. vs_products[1] .. "\" }\n  }\n\n  " ..
               vc_product_version_disclaimer)
   end
