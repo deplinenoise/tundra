@@ -40,10 +40,12 @@ local _staticlib_mt = nodegen.create_eval_subclass({
     -- Solves iterative issues with e.g. AR
   OverwriteOutputs = false,
   IsStaticLib = true,
+  PropagatesDepends = true,
 }, _native_mt)
 
 local _objgroup_mt = nodegen.create_eval_subclass({
   Label = "ObjGroup $(<)",
+  PropagatesDepends = true,
 }, _native_mt)
 
 local _shlib_mt = nodegen.create_eval_subclass({
@@ -60,6 +62,7 @@ local _extlib_mt = nodegen.create_eval_subclass({
   Suffix = "",
   Prefix = "",
   Label = "",
+  PropagatesDepends = true,
 }, _native_mt)
 
 local _is_native_mt = util.make_lookup_table { _object_mt, _program_mt, _staticlib_mt, _shlib_mt, _extlib_mt, _objgroup_mt }
@@ -138,6 +141,18 @@ function _native_mt:create_dag(env, data, input_deps)
   local shlibsuffix = { env:get("SHLIBLINKSUFFIX") }
   local my_extra_deps = {}
 
+  -- Only link ObjGroups reachable without crossing a StaticLibrary (since a
+  -- StaticLibrary already archives any ObjGroup it depends on).
+  local unarchived_objgroups = util.make_lookup_table(
+    nodegen.expand_dependencies(self, data.DirectDepends or {}, env, function (u)
+      return u.PropagatesDepends and not u.IsStaticLib
+    end)
+  )
+
+  -- Collect static library outputs separately so all object files (including
+  -- ObjGroups) precede static archives on the linker command line.
+  local static_lib_outputs = {}
+
   -- Link with libraries in dependencies.
   for _, dep in util.nil_ipairs(data.Depends) do
 
@@ -150,43 +165,47 @@ function _native_mt:create_dag(env, data, input_deps)
       local node = dep:get_dag(env:get_parent())
       if #node.outputs > 0 then
         my_extra_deps[#my_extra_deps + 1] = node
-        local target = dep.Decl.Target or dep.Decl.Name
-        target = env:interpolate(target)
-        local dir, fn = path.split(target)
-        local libpfx = env:interpolate("$(LIBPREFIX)")
-        if fn:sub(1, libpfx:len()) == libpfx then
-          fn = fn:sub(libpfx:len()+1)
-        end
-        local link_lib = path.drop_suffix(fn) .. '$(SHLIBLINKSUFFIX)'
-        env:append('LIBS', link_lib)
-        if dir:len() > 0 then
-          env:append('LIBPATH', dir)
+        if not self.IsStaticLib then
+          local target = dep.Decl.Target or dep.Decl.Name
+          target = env:interpolate(target)
+          local dir, fn = path.split(target)
+          local libpfx = env:interpolate("$(LIBPREFIX)")
+          if fn:sub(1, libpfx:len()) == libpfx then
+            fn = fn:sub(libpfx:len()+1)
+          end
+          local link_lib = path.drop_suffix(fn) .. '$(SHLIBLINKSUFFIX)'
+          env:append('LIBS', link_lib)
+          if dir:len() > 0 then
+            env:append('LIBPATH', dir)
+          end
         end
       end
     elseif dep.Keyword == "StaticLibrary" then
       local node = dep:get_dag(env:get_parent())
       my_extra_deps[#my_extra_deps + 1] = node
       if not self.IsStaticLib then
-        node:insert_output_files(sources, libsuffix)
+        node:insert_output_files(static_lib_outputs, libsuffix)
       end
     elseif dep.Keyword == "ObjGroup" then
-      -- We want all .obj files
-      local objsuffix = { env:get("OBJECTSUFFIX") }
+      if unarchived_objgroups[dep] then
+        -- We want all .obj files
+        local objsuffix = { env:get("OBJECTSUFFIX") }
 
-      -- And also .res files, if we know what that is
-      if env:has_key("W32RESSUFFIX") then
-        objsuffix[#objsuffix + 1] = env:get("W32RESSUFFIX")
-      end
+        -- And also .res files, if we know what that is
+        if env:has_key("W32RESSUFFIX") then
+          objsuffix[#objsuffix + 1] = env:get("W32RESSUFFIX")
+        end
 
-      local node = dep:get_dag(env:get_parent())
-      my_extra_deps[#my_extra_deps + 1] = node
-      if not sources then
-        sources = {}
-        data.Sources = sources
-      end
-      for _, dep in util.nil_ipairs(node.deps) do
-        my_extra_deps[#my_extra_deps + 1] = dep
-        dep:insert_output_files(sources, objsuffix)
+        local node = dep:get_dag(env:get_parent())
+        my_extra_deps[#my_extra_deps + 1] = node
+        if not sources then
+          sources = {}
+          data.Sources = sources
+        end
+        for _, dep in util.nil_ipairs(node.deps) do
+          my_extra_deps[#my_extra_deps + 1] = dep
+          dep:insert_output_files(sources, objsuffix)
+        end
       end
     else
 
@@ -223,6 +242,14 @@ function _native_mt:create_dag(env, data, input_deps)
 
       ]]--
     end
+  end
+
+  if #static_lib_outputs > 0 then
+    if not sources then
+      sources = {}
+      data.Sources = sources
+    end
+    util.append_table(sources, static_lib_outputs)
   end
 
   -- Compile the precompiled header if it wasn't already compiled as part of Sources.
