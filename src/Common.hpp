@@ -49,6 +49,14 @@ void NORETURN Croak(const char* fmt, ...);
 // Terminate the program with an error message on stderr, also printing the errno/GetLastError() status
 void NORETURN CroakErrno(const char* fmt, ...);
 
+#if defined(TUNDRA_WIN32)
+// Format a Win32 GetLastError() code into buf (stripping trailing CR/LF) and return buf.
+const char* FormatWin32Error(uint32_t err, char* buf, size_t buf_size);
+
+// Terminate the program with an error message on stderr, printing GetLastError() status.
+void NORETURN CroakWin32(const char* fmt, ...);
+#endif
+
 // Abort the program with an error message on stderr
 void NORETURN CroakAbort(const char* fmt, ...);
 

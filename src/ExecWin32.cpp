@@ -70,7 +70,10 @@ static HANDLE AllocFd(int job_id)
 
     if (INVALID_HANDLE_VALUE == result)
     {
-      fprintf(stderr, "failed to create temporary file %s\n", temp_dir);
+      DWORD err = GetLastError();
+      char err_msg[512];
+      fprintf(stderr, "failed to create temporary file %s: Win32 error %lu (%s)\n",
+        temp_dir, (unsigned long) err, FormatWin32Error((uint32_t) err, err_msg, sizeof(err_msg)));
       return INVALID_HANDLE_VALUE;
     }
 
@@ -549,6 +552,8 @@ static int Win32Spawn(int job_id, const char *cmd_line, const ExecEnv *env, cons
   buffer[sizeof(buffer)-1] = '\0';
 
   output_handle = AllocFd(job_id);
+  if (INVALID_HANDLE_VALUE == output_handle)
+    return 1;
 
   memset(&pinfo, 0, sizeof(pinfo));
   memset(&sinfo, 0, sizeof(sinfo));
@@ -560,9 +565,14 @@ static int Win32Spawn(int job_id, const char *cmd_line, const ExecEnv *env, cons
   HANDLE job_object = CreateJobObject(NULL, NULL);
   if (!job_object)
   {
-    char error[256];
-    _snprintf(error, sizeof error, "ERROR: Couldn't create job object. Win32 error = %d", (int) GetLastError());
+    DWORD err = GetLastError();
+    char err_msg[512];
+    char error[640];
+    _snprintf(error, sizeof error, "ERROR: Couldn't create job object. Win32 error = %lu (%s)",
+      (unsigned long) err, FormatWin32Error((uint32_t) err, err_msg, sizeof(err_msg)));
+    error[sizeof(error) - 1] = '\0';
     PrintLineToHandle(output_handle, error);
+    FreeFd(job_id, output_handle);
     return 1;
   }
 
@@ -600,8 +610,12 @@ static int Win32Spawn(int job_id, const char *cmd_line, const ExecEnv *env, cons
   }
   else
   {
-    char error[256];
-    _snprintf(error, sizeof error, "ERROR: Couldn't launch process. Win32 error = %d", (int) GetLastError());
+    DWORD err = GetLastError();
+    char err_msg[512];
+    char error[640];
+    _snprintf(error, sizeof error, "ERROR: Couldn't launch process. Win32 error = %lu (%s)",
+      (unsigned long) err, FormatWin32Error((uint32_t) err, err_msg, sizeof(err_msg)));
+    error[sizeof(error) - 1] = '\0';
     PrintLineToHandle(output_handle, error);
   }
 
@@ -680,9 +694,18 @@ ExecResult ExecuteProcess(
       DWORD rc;
 
       rc = GetTempPath(sizeof(tmp_dir), tmp_dir);
-      if (rc >= sizeof(tmp_dir) || 0 == rc)
+      if (0 == rc)
       {
-        fprintf(stderr, "couldn't get temporary directory for response file; win32 error=%d", (int) GetLastError());
+        DWORD err = GetLastError();
+        char err_msg[512];
+        fprintf(stderr, "couldn't get temporary directory for response file: Win32 error %lu (%s)\n",
+          (unsigned long) err, FormatWin32Error((uint32_t) err, err_msg, sizeof(err_msg)));
+        return result;
+      }
+      if (rc >= sizeof(tmp_dir))
+      {
+        fprintf(stderr, "couldn't get temporary directory for response file: path exceeds %zu bytes\n",
+          sizeof(tmp_dir) - 1);
         return result;
       }
 
@@ -692,23 +715,54 @@ ExecResult ExecuteProcess(
       static uint32_t foo = 0;
       uint32_t sequence = AtomicIncrement(&foo);
 
-      _snprintf(response_file, sizeof response_file, "%s\\tundra.resp.%u.%u", tmp_dir, GetCurrentProcessId(), sequence);
+      _snprintf(response_file, sizeof response_file, "%s\\tundra.resp.%lu.%u", tmp_dir, (unsigned long) GetCurrentProcessId(), sequence);
       response_file[sizeof(response_file)-1] = '\0';
 
       {
         HANDLE hf = CreateFileA(response_file, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
         if (INVALID_HANDLE_VALUE == hf)
         {
-          fprintf(stderr, "couldn't create response file %s; @err=%u", response_file, (unsigned int) GetLastError());
+          DWORD err = GetLastError();
+          char err_msg[512];
+          fprintf(stderr, "couldn't create response file %s: Win32 error %lu (%s)\n",
+            response_file, (unsigned long) err, FormatWin32Error((uint32_t) err, err_msg, sizeof(err_msg)));
           return result;
         }
 
-        DWORD written;
-        WriteFile(hf, option_end + 1, (DWORD) strlen(option_end + 1), &written, NULL);
+        const char* payload = option_end + 1;
+        const size_t payload_len = strlen(payload);
+        size_t total_written = 0;
+        while (total_written < payload_len)
+        {
+          const DWORD chunk = (DWORD) std::min(payload_len - total_written, size_t(INT_MAX));
+          DWORD written = 0;
+          if (!WriteFile(hf, payload + total_written, chunk, &written, NULL))
+          {
+            DWORD err = GetLastError();
+            char err_msg[512];
+            fprintf(stderr, "couldn't write response file %s: Win32 error %lu (%s)\n",
+              response_file, (unsigned long) err, FormatWin32Error((uint32_t) err, err_msg, sizeof(err_msg)));
+            CloseHandle(hf);
+            remove(response_file);
+            return result;
+          }
+          if (0 == written)
+          {
+            fprintf(stderr, "couldn't write response file %s: zero bytes written\n", response_file);
+            CloseHandle(hf);
+            remove(response_file);
+            return result;
+          }
+          total_written += written;
+        }
 
         if (!CloseHandle(hf))
         {
-          fprintf(stderr, "couldn't close response file %s: errno=%d", response_file, errno);
+          DWORD err = GetLastError();
+          char err_msg[512];
+          fprintf(stderr, "couldn't close response file %s: Win32 error %lu (%s)\n",
+            response_file, (unsigned long) err, FormatWin32Error((uint32_t) err, err_msg, sizeof(err_msg)));
+          remove(response_file);
           return result;
         }
         hf = NULL;
@@ -725,6 +779,7 @@ ExecResult ExecuteProcess(
 
             fprintf(stderr, "Couldn't copy command (%s...) before response file suffix. "
                 "Move the response file suffix closer to the command starting position.\n", truncated_cmd);
+            remove(response_file);
             return result;
         }
         strncpy(command_buf, cmd_line, copy_len);

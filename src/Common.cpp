@@ -74,22 +74,65 @@ void NORETURN Croak(const char* fmt, ...)
     exit(1);
 }
 
-void NORETURN CroakErrno(const char* fmt, ...)
+#if defined(TUNDRA_WIN32)
+const char* FormatWin32Error(uint32_t err, char* buf, size_t buf_size)
 {
+  if (0 == buf_size)
+    return "";
+
+  DWORD len = FormatMessageA(
+    FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+    NULL,
+    (DWORD) err,
+    MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT),
+    buf,
+    (DWORD) buf_size,
+    NULL);
+
+  while (len > 0 && (buf[len - 1] == '\r' || buf[len - 1] == '\n'))
+    --len;
+
+  if (0 == len)
+    _snprintf(buf, buf_size, "unknown error");
+  else
+    buf[len] = '\0';
+
+  buf[buf_size - 1] = '\0';
+  return buf;
+}
+
+void NORETURN CroakWin32(const char* fmt, ...)
+{
+  DWORD gle = GetLastError();
   va_list args;
   va_start(args, fmt);
   vfprintf(stderr, fmt, args);
   va_end(args);
   fprintf(stderr, "\n");
-  fprintf(stderr, "errno: %d (%s)\n", errno, strerror(errno));
+  char msg_buf[512];
+  fprintf(stderr, "Win32 error: %lu (%s)\n", (unsigned long) gle, FormatWin32Error((uint32_t) gle, msg_buf, sizeof(msg_buf)));
+  if (DebuggerAttached())
+    abort();
+  else
+    exit(1);
+}
+#endif
+
+void NORETURN CroakErrno(const char* fmt, ...)
+{
 #if defined(TUNDRA_WIN32)
   DWORD gle = GetLastError();
-
-  char* message = nullptr;
-  size_t size = FormatMessageA(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
-                                 NULL, gle, MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT), (char*)&message, 0, NULL);
-    
-  fprintf(stderr, "Win32 GLE: %u (%s)\n", gle, message);
+#endif
+  int saved_errno = errno;
+  va_list args;
+  va_start(args, fmt);
+  vfprintf(stderr, fmt, args);
+  va_end(args);
+  fprintf(stderr, "\n");
+  fprintf(stderr, "errno: %d (%s)\n", saved_errno, strerror(saved_errno));
+#if defined(TUNDRA_WIN32)
+  char msg_buf[512];
+  fprintf(stderr, "Win32 error: %lu (%s)\n", (unsigned long) gle, FormatWin32Error((uint32_t) gle, msg_buf, sizeof(msg_buf)));
 #endif
   if (DebuggerAttached())
     abort();

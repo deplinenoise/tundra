@@ -278,7 +278,7 @@ int main(int argc, char* argv[])
     HANDLE self_copy = NULL;
     if (!DuplicateHandle(myproc, myproc, myproc, &self_copy, 0, TRUE, DUPLICATE_SAME_ACCESS))
     {
-      CroakErrno("DuplicateHandle() failed");
+      CroakWin32("DuplicateHandle() failed");
     }
 
     // Expose handle in the environment for the child process.
@@ -294,18 +294,20 @@ int main(int argc, char* argv[])
     ZeroMemory(&proc_info, sizeof proc_info);
     startup_info.cb = sizeof startup_info;
 
-    HANDLE job_handle = CreateJobObject(NULL,  NULL);
+    HANDLE job_handle = CreateJobObject(NULL, NULL);
+    if (!job_handle)
+      CroakWin32("CreateJobObject() failed");
 
     // Set job object limits so children can break out.
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits;
     ZeroMemory(&limits, sizeof(limits));
     limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_BREAKAWAY_OK | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
 
-    if (!SetInformationJobObject(job_handle, JobObjectExtendedLimitInformation, &limits, sizeof limits) )
-      CroakErrno("couldn't set job info");
+    if (!SetInformationJobObject(job_handle, JobObjectExtendedLimitInformation, &limits, sizeof limits))
+      CroakWin32("SetInformationJobObject() failed");
 
     if (!CreateProcessA(NULL, GetCommandLineA(), NULL, NULL, TRUE, CREATE_BREAKAWAY_FROM_JOB|CREATE_NEW_PROCESS_GROUP|CREATE_SUSPENDED, NULL, NULL, &startup_info, &proc_info))
-      CroakErrno("CreateProcess() failed");
+      CroakWin32("CreateProcess() failed");
 
     AssignProcessToJobObject(job_handle, proc_info.hProcess);
     ResumeThread(proc_info.hThread);
