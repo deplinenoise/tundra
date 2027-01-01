@@ -138,6 +138,46 @@ sub test7 {
   });
 }
 
+sub test8 {
+  run_test({
+    'tundra.lua' => $build_file,
+    'foo.asm' => "label:  incbin \"bar.bin\"\n",
+    'bar.bin' => "something\n"
+  }, sub {
+    update_file 'bar.bin', "something else\n";
+  });
+}
+
+sub test9 {
+  run_test({
+    'tundra.lua' => $build_file,
+    'foo.asm' => "label:incbin \"bar.bin\"\n",
+    'bar.bin' => "something\n"
+  }, sub {
+    update_file 'bar.bin', "something else\n";
+  });
+}
+
+sub test10 {
+  run_test({
+    'tundra.lua' => $build_file,
+    'foo.asm' => "  .local_label:\tincbin \"bar.bin\"\n",
+    'bar.bin' => "something\n"
+  }, sub {
+    update_file 'bar.bin', "something else\n";
+  });
+}
+
+sub test11 {
+  run_test({
+    'tundra.lua' => $build_file,
+    'foo.asm' => "label_no_colon incbin \"bar.bin\"\n",
+    'bar.bin' => "something\n"
+  }, sub {
+    update_file 'bar.bin', "something else\n";
+  });
+}
+
 deftest {
   name => "yasm (generic) include scanning",
   procs => [
@@ -148,5 +188,9 @@ deftest {
     "Basic incbin" => \&test5,
     "incbin doesn't follow" => \&test6,
     "Incbin via ASMINCPATH" => \&test7,
+    "Incbin preceded by label with colon" => \&test8,
+    "Incbin preceded by label without space" => \&test9,
+    "Incbin preceded by indented local label" => \&test10,
+    "Incbin preceded by column-0 label without colon" => \&test11,
   ],
 };

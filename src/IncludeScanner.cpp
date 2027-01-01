@@ -131,6 +131,33 @@ ScanIncludesCpp(char* buffer, MemAllocLinear* allocator)
   return list.m_Head;
 }
 
+static bool
+IsAsmLabelFirstChar(unsigned char c)
+{
+  return isalnum(c) || c == '_' || c == '.' || c == '$' || c == '?';
+}
+
+static bool
+IsAsmLabelChar(unsigned char c)
+{
+  return IsAsmLabelFirstChar(c) || c == '@';
+}
+
+static const KeywordData*
+MatchGenericKeyword(const char* p, const GenericScannerData& config)
+{
+  for (const KeywordData& kwdata : config.m_Keywords)
+  {
+    if (kwdata.m_StringLength > 0 &&
+        0 == strncmp(kwdata.m_String, p, kwdata.m_StringLength) &&
+        isspace((unsigned char) p[kwdata.m_StringLength]))
+    {
+      return &kwdata;
+    }
+  }
+  return nullptr;
+}
+
 static IncludeData*
 ScanLineGeneric(MemAllocLinear* allocator, const char *start_in, const GenericScannerData& config)
 {
@@ -141,33 +168,71 @@ ScanLineGeneric(MemAllocLinear* allocator, const char *start_in, const GenericSc
   const bool use_separators = 0 != (config.m_Flags & GenericScannerData::kFlagUseSeparators);
   const bool bare_is_system = 0 != (config.m_Flags & GenericScannerData::kFlagBareMeansSystem);
 
-	while (isspace(*start))
+	while (isspace((unsigned char) *start))
 		++start;
-
-	if (require_ws && start == start_in)
-		return nullptr;
 
   const KeywordData* keyword = nullptr;
 
-  for (const KeywordData& kwdata : config.m_Keywords)
-  {
-    if (0 == strncmp(kwdata.m_String, start, kwdata.m_StringLength))
-    {
-      keyword = &kwdata;
-      break;
+	if (!require_ws || start > start_in)
+	{
+		keyword = MatchGenericKeyword(start, config);
+	}
+
+	// Allow optional label prefixes before the keyword (e.g. "label: incbin \"foo\"",
+	// "a: b: .incbin \"foo\"", or when require_ws is set, a column-0 label without a
+	// colon like "label incbin \"foo\"").
+	if (!keyword)
+	{
+		const char* p = start;
+		bool saw_colon_label = false;
+
+		while (IsAsmLabelFirstChar((unsigned char) *p))
+		{
+			const char* label_end = p + 1;
+			while (IsAsmLabelChar((unsigned char) *label_end))
+				++label_end;
+
+			const char* after_ws = label_end;
+			while (isspace((unsigned char) *after_ws))
+				++after_ws;
+
+			if (*after_ws == ':')
+			{
+				p = after_ws + 1;
+				if (*p == ':')
+					++p;
+				while (isspace((unsigned char) *p))
+					++p;
+				saw_colon_label = true;
+			}
+			else
+			{
+				if (!saw_colon_label && require_ws && start == start_in && after_ws > label_end)
+				{
+					p = after_ws;
+					keyword = MatchGenericKeyword(p, config);
+					if (keyword)
+						start = p;
+				}
+				break;
+			}
+		}
+
+		if (!keyword && saw_colon_label)
+		{
+			keyword = MatchGenericKeyword(p, config);
+			if (keyword)
+				start = p;
 		}
 	}
 
 	if (!keyword)
 		return nullptr;
 
-	start += keyword->m_StringLength;
-	
-  // TDDO: Should make this optional
-	if (!isspace(*start++))
-		return nullptr;
+	// Skip the matched keyword and the mandatory trailing whitespace verified above.
+	start += keyword->m_StringLength + 1;
 
-	while (isspace(*start))
+	while (isspace((unsigned char) *start))
 		++start;
 
   IncludeData* dest = LinearAllocate<IncludeData>(allocator);
@@ -211,7 +276,7 @@ ScanLineGeneric(MemAllocLinear* allocator, const char *start_in, const GenericSc
 		str_start = start;
 
 		// just grab the next token 
-		while (*start && !isspace(*start))
+		while (*start && !isspace((unsigned char) *start))
 			++start;
 
 		if (str_start == start)
