@@ -568,8 +568,11 @@ function _nodegen:configure_env(env, deps)
   end
 end
 
-local function resolve_sources(env, items, accum, base_dir)
-  local ignored_exts = util.make_lookup_table(env:get_list("IGNORED_AUTOEXTS", {}))
+local function resolve_sources(env, items, accum, base_dir, raw_files)
+  local ignored_exts = nil
+  if not raw_files then
+    ignored_exts = util.make_lookup_table(env:get_list("IGNORED_AUTOEXTS", {}))
+  end
   for _, item in util.nil_ipairs(items) do
     local type_name = type(item)
 
@@ -581,13 +584,13 @@ local function resolve_sources(env, items, accum, base_dir)
       elseif getmetatable(item) then
         accum[#accum + 1] = item:get_dag(env)
       else
-        resolve_sources(env, item, accum, item.SourceDir or base_dir)
+        resolve_sources(env, item, accum, item.SourceDir or base_dir, raw_files)
       end
     elseif type_name ~= "string" then
       errors.raise_at(nil, "expected a file name in source list, got %s", errors.describe_value(item))
     else
       local ext = path.get_extension(item)
-      if not ignored_exts[ext] then
+      if not ignored_exts or not ignored_exts[ext] then
         if not base_dir or path.is_absolute(item) then
           accum[#accum + 1] = item
         else
@@ -608,7 +611,8 @@ end
 --
 -- list - list of source files and nodes that produce source files
 -- suffixes - acceptable source suffixes to pick up from nodes in source list
-local function analyze_sources(env, pass, list, suffixes)
+-- raw_files - if true, do not run implicit make rules on collected files
+local function analyze_sources(env, pass, list, suffixes, raw_files)
   if not list then
     return nil
   end
@@ -651,9 +655,15 @@ local function analyze_sources(env, pass, list, suffixes)
       src:insert_output_files(files, suffixes)
     elseif type(src) == "table" then
       errors.raise_at(nil, "unexpected table in source list: %s", util.tostring(src))
+    elseif type(src) ~= "string" then
+      errors.raise_at(nil, "expected a file name in source list, got %s", errors.describe_value(src))
     else
       files[#files + 1] = src
     end
+  end
+
+  if raw_files then
+    return files, deps
   end
 
   while true do
@@ -682,9 +692,9 @@ local function x_source_list(self, name, info, value, env, out_deps)
   else
     source_files = value
   end
-  local sources = resolve_sources(env, source_files, {}, self.Decl.SourceDir)
-  local source_exts = env:get_list(info.ExtensionKey)
-  local inputs, ideps = analyze_sources(env, resolve_pass(self.Decl.Pass), sources, source_exts)
+  local sources = resolve_sources(env, source_files, {}, self.Decl.SourceDir, info.RawFiles)
+  local source_exts = info.ExtensionKey and env:get_list(info.ExtensionKey) or nil
+  local inputs, ideps = analyze_sources(env, resolve_pass(self.Decl.Pass), sources, source_exts, info.RawFiles)
   if ideps then
     util.append_table(out_deps, ideps)
   end
@@ -1097,8 +1107,15 @@ function add_evaluator(name, meta_tbl, blueprint)
           name, entry_name, errors.describe_value(type_), errors.list_names(types))
       end
 
-      if val.Type == "source_list" and not val.ExtensionKey then
-        errors.raise("%s: Blueprint entry '%s' is a source_list and must provide ExtensionKey", name, entry_name)
+      if val.Type == "source_list" then
+        if val.ExtensionKey ~= nil and type(val.ExtensionKey) ~= "string" then
+          errors.raise("%s: Blueprint entry '%s' ExtensionKey must be a string, got %s",
+            name, entry_name, errors.describe_value(val.ExtensionKey))
+        end
+        if val.RawFiles ~= nil and type(val.RawFiles) ~= "boolean" then
+          errors.raise("%s: Blueprint entry '%s' RawFiles must be a boolean, got %s",
+            name, entry_name, errors.describe_value(val.RawFiles))
+        end
       end
 
       if val.Keys ~= nil then
