@@ -273,6 +273,51 @@ Make, mostly for performance reasons:
 - The build engine runs
 - The build state is saved for subsequent runs
 
+=== Frontend/backend split and binary cache files
+
+Tundra 2.0 splits DAG generation (the Lua frontend, `t2-lua`) from build
+execution (the C++ backend, `tundra2`):
+
+- `t2-lua` evaluates `tundra.lua` and unit scripts and writes the dependency
+  graph as JSON, which `tundra2` compiles into a binary memory-mapped file
+  (`.tundra2.dag`).
+- On subsequent builds where no Lua script, globbed directory, or accessed OS
+  environment variable has changed, `tundra2` maps `.tundra2.dag` directly
+  without starting Lua at all.
+- Tundra maintains four binary cache files in the project root:
+  * `.tundra2.dag` -- compiled dependency graph, configs, passes, scanners, and
+    file/glob/environment signatures
+  * `.tundra2.state` -- per-node input signatures, build results, and output
+    file lists from previous runs (used for rebuild checks and stale-output
+    cleanup)
+  * `.tundra2.scancache` -- cached header/include scan results
+  * `.tundra2.digestcache` -- cached SHA-1 content digests for files matched by
+    `ContentDigestExtensions`
+
+All four files are caches and can safely be deleted at any time to force a
+fresh DAG generation or rebuild.
+
+=== Inspecting build state with `t2-inspect`
+
+The `t2-inspect` utility dumps the contents of any of Tundra's binary cache
+files as human-readable text, which is useful when debugging build rules,
+scanners, passes, or unexpected rebuilds:
+
+[source,sh]
+-------------------------------------------------------------------------------
+$ t2-inspect                  # defaults to .tundra2.dag
+$ t2-inspect .tundra2.dag
+$ t2-inspect .tundra2.state
+$ t2-inspect .tundra2.scancache
+$ t2-inspect .tundra2.digestcache
+-------------------------------------------------------------------------------
+
+`t2-inspect` selects the format from the file extension (`.dag`, `.state`,
+`.scancache`, or `.digestcache`). For `.tundra2.dag`, it prints every DAG node
+(its GUID, flags, action, annotation, pass, dependencies, inputs, outputs,
+environment block, and scanner), all build tuples, and the recorded file, glob,
+and environment signatures.
+
 == The tundra.lua file
 
 The file +tundra.lua+ is read by Tundra when you invoke it. This is a regular
@@ -948,11 +993,17 @@ what files to build rather than to manually type every file out in the
 `Sources` list. You can also combine the two for greater control by mixing
 globs and filenames.
 
+`Glob` and `FGlob` are not loaded by default; you must add
+`require "tundra.syntax.glob"` at the top of your `units.lua` (or `tundra.lua`)
+file before calling them.
+
 Globs come in two versions, `Glob` and `FGlob`.
 
 .Glob Synopsis
 [source,lua]
 -------------------------------------------------------------------------------
+require "tundra.syntax.glob"
+
 Glob {
     -- required
     Dir = "...",
@@ -970,6 +1021,8 @@ we're getting all `.c` and `.cpp` files from `my_dir`.
 .Glob Example
 [source,lua]
 -------------------------------------------------------------------------------
+require "tundra.syntax.glob"
+
 Program {
     ...
     Sources = { Glob { Dir = "my_dir", Extensions = { ".c", ".cpp" } } },
@@ -986,6 +1039,8 @@ list has been retrieved:
 .FGlob Synopsis
 [source,lua]
 -------------------------------------------------------------------------------
+require "tundra.syntax.glob"
+
 FGlob {
     -- required
     Dir = "...",
@@ -1009,6 +1064,8 @@ filename for that platform:
 .FGlob Example
 [source,lua]
 -------------------------------------------------------------------------------
+require "tundra.syntax.glob"
+
 Program {
     ...
     Sources = {
@@ -1018,7 +1075,6 @@ Program {
             Filters = {
                 { Pattern = "/debug/"; Config = "*-*-debug" },
                 { Pattern = "win32"; Config = "win32-*-*" },
-                { Pattern = "[/\\]_[^/\\]*$"; Config = "ignore" },
             }
         }
     },
@@ -1026,13 +1082,11 @@ Program {
 }
 -------------------------------------------------------------------------------
 
-If you wish to exclude files based on a pattern you can specify a configuration
-that doesn't exist. In the above example the pattern `[/\\]_[^/\\]*$` will ignore all
-files where the file name starts with `_`.
-
-The initial seperator is necessary as tundra passes the full path before
-applying the filter (note: we need a character class that matches both POSIX and
-Win32 style paths if we want this to work on all platforms).
+Every `Config` pattern in `Filters` must match at least one declared
+configuration (see <<build-script-errors>>). To exclude files that should not
+be built in any configuration, filter the list returned by `Glob` in Lua (for
+example with `local util = require "tundra.util"` and `util.filter`) before
+passing it to `Sources`.
 
 Lua patterns are not regular expressions but they are closely related. Instead
 of using backslash, `%` is used to reference predefined character classes or
@@ -1144,12 +1198,29 @@ derived from the global one.)
 
 === The basic environment
 
-With no tools or platform settings loaded, the following keys are always available:
+The following keys are set by Tundra for each build tuple (before toolsets run,
+except `UNIT_PREFIX` which is set on each named unit's environment):
 
-- +OBJECTROOT+ - specifies the directory in which variant-specific build
-  directories will be created (default: +tundra-output+)
+[width="90%",cols="4,9",options="header"]
+|=============================================================================
+|Variable          |Description
+|`OBJECTROOT`      |Root directory for build outputs (default: `t2-output`)
+|`OBJECTDIR`       |Per-tuple output directory: `$(OBJECTROOT)$(SEP)$(BUILD_ID)`
+|`SEP`             |Host platform path separator (`/` on Unix, `\` on Windows)
+|`BUILD_ID`        |Full build tuple identifier, e.g. `linux-gcc-debug-default`
+|`CURRENT_PLATFORM`|Platform part of the active config name, e.g. `linux` or `win64`
+|`CURRENT_TOOLSET` |Toolset part of the active config name, e.g. `gcc` or `msvc`
+|`CURRENT_VARIANT` |Active variant name, e.g. `debug`, `release`, or `production`
+|`UNIT_PREFIX`     |Per-unit subdirectory prefix (`__<unit name>`) set on named units
+|`HOSTPROGSUFFIX`  |Host executable suffix (`""` on Unix, `".exe"` on Windows)
+|`HOSTSHLIBSUFFIX` |Host shared library suffix (`".so"` on Linux/BSD, `".dylib"` on macOS, `".dll"` on Windows)
+|`DOTNETRUN`       |Command prefix for running .NET tools (`"mono "` on Unix, `""` on Windows)
+|=============================================================================
 
-- +SEP+ - The path separator used on the host platform
+C/C++ toolsets (`generic-cpp`, `gcc`, `msvc`, etc.) also define target file
+naming variables: `OBJECTSUFFIX` (`.o` / `.obj`), `PROGSUFFIX`, `PROGPREFIX`,
+`LIBSUFFIX` (`.a` / `.lib`), `LIBPREFIX` (`lib` / `""`), `SHLIBSUFFIX`,
+`SHLIBPREFIX`, and `SHLIBLINKSUFFIX`.
 
 === Interpolation
 
@@ -1272,6 +1343,101 @@ These environment variables apply to .NET-based toolsets:
 - `CSRESGEN` - The resource compiler
 - `CSCLIBCOM` - Command line to generate a library
 - `CSCEXECOM` - Command line to generate an executable
+
+== Generating IDE project files
+
+Tundra can generate project files for Visual Studio, Xcode, and CodeLite that
+invoke `tundra2` as the external build command while still giving the IDE your
+source files and headers (and, depending on the generator, include paths and
+defines) for navigation and debugging.
+
+Run `tundra2` with `-g` (`--ide-gen`) and the name of a generator module:
+
+[source,sh]
+-------------------------------------------------------------------------------
+$ tundra2 -g msvc142      # Visual Studio 2019 (.sln / .vcxproj)
+$ tundra2 -g xcode7       # Xcode (.xcodeproj)
+$ tundra2 -g codelite     # CodeLite (.workspace / .project)
+-------------------------------------------------------------------------------
+
+If the generator name contains no `.`, Tundra loads `tundra.ide.<name>` (you
+can also pass a full Lua module name located in `ScriptDirs`). Built-in
+generators include:
+
+[width="90%",cols="3,9",options="header"]
+|=============================================================================
+|Generator                                           |Target IDE
+|`msvc100`, `msvc110`, `msvc120`                     |Visual Studio 2010, 2012, 2013
+|`msvc140`, `msvc141`, `msvc142`, `msvc143`          |Visual Studio 2015, 2017, 2019, 2022
+|`xcode3`, `xcode5`, `xcode7`                        |Apple Xcode
+|`codelite`                                          |CodeLite
+|=============================================================================
+
+You can customize the generated projects with `IdeGenerationHints` in the
+`Build` block and on individual units. For Visual Studio (see
+`examples/fancyvs` for a complete example):
+
+[source,lua]
+-------------------------------------------------------------------------------
+Build {
+    Units = function()
+        StaticLibrary {
+            Name = "mylib",
+            Sources = {
+                "mylib.hpp", -- ignored by compiler, included in IDE projects
+                "mylib.cpp",
+            },
+            IdeGenerationHints = {
+                Msvc = { SolutionFolder = "Libraries" },
+            },
+        }
+        ...
+    end,
+    Configs = { ... },
+    IdeGenerationHints = {
+        Msvc = {
+            PlatformMappings = { ['win64-vs2019'] = 'x64' },
+            VariantMappings  = { ['debug'] = 'Debug', ['release'] = 'Release' },
+        },
+        MsvcSolutionDir = 'vs2019',
+        MsvcSolutions = {
+            ['Everything.sln'] = {}, -- empty table includes all units
+            ['AppOnly.sln'] = { Projects = { "app" } },
+        },
+        BuildAllByDefault = true,
+    },
+}
+-------------------------------------------------------------------------------
+
+Headers listed in a native unit's `Sources` are skipped by the compiler via
+`IGNORED_AUTOEXTS` (`.h`, `.hpp`, `.hh`, `.hxx`, `.inl`, `.natvis`). The IDE
+generators collect `.h`, `.hpp`, `.hh`, and `.inl` files (plus `.natvis` for
+Visual Studio and CodeLite) so they appear in your project tree.
+
+== Migrating from Tundra 1.0
+
+If you are upgrading build scripts or custom extensions from Tundra 1.0 to 2.0,
+note the following changes:
+
+- *Executables and output directory*: The driver binary is now `tundra2` (with
+  companion tools `t2-lua` and `t2-inspect`), the default `OBJECTROOT` changed
+  from `tundra-output` to `t2-output`, and cache files use the `.tundra2.*`
+  prefix (`.tundra2.dag`, `.tundra2.state`, `.tundra2.scancache`,
+  `.tundra2.digestcache`).
+- *`SupportedHosts` controls DAG generation*: Because the DAG is generated once
+  for all active configurations on the current host, each non-`Virtual`
+  `Config` must set `SupportedHosts` (or `DefaultOnHost`). A non-`Virtual`
+  config that omits both gets no supported hosts (with a `1.0-compat` warning)
+  and is not generated into the DAG on any host.
+- *`depgraph.make_node` replaces `env:make_node`*: In custom unit extensions,
+  `make_node` is no longer a method on `env`. Require `tundra.depgraph` and
+  call `depgraph.make_node { Env = env, ... }` with an explicit non-nil `Env`
+  field (and `InputFiles` / `OutputFiles` instead of `Inputs` / `Outputs`).
+- *`tundra.unitgen.load_toolset`*: `load_toolset` moved from `tundra.boot` to
+  `tundra.unitgen`.
+- *`Glob` / `FGlob` require an explicit import*: Add
+  `require "tundra.syntax.glob"` in any unit script that calls `Glob` or
+  `FGlob`.
 
 == Toolsets
 
