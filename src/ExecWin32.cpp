@@ -43,39 +43,73 @@
 namespace t2
 {
 
-static char              s_TemporaryDir[MAX_PATH];
+static char*             s_TemporaryDir = nullptr;
+static size_t            s_TemporaryDirLen = 0;
 static DWORD             s_TundraPid;
 static Mutex             s_FdMutex;
 
 static HANDLE           *s_TempFiles;
 
+static size_t CheckedAddSize(size_t a, size_t b)
+{
+  if (b > SIZE_MAX - a)
+    Croak("buffer size overflow in Win32 process spawning");
+  return a + b;
+}
+
+static char* FormatTempFilePath(const char* prefix, unsigned long pid, unsigned long seq)
+{
+  if (!s_TemporaryDir)
+    Croak("ExecInit must be called before spawning Win32 processes");
+
+  const bool need_sep = s_TemporaryDirLen > 0 &&
+      s_TemporaryDir[s_TemporaryDirLen - 1] != '\\' &&
+      s_TemporaryDir[s_TemporaryDirLen - 1] != '/';
+  const size_t prefix_len = strlen(prefix);
+  // 2 decimal unsigned longs (up to 20 digits each) + 2 dots + separator + NUL
+  const size_t cap = CheckedAddSize(CheckedAddSize(s_TemporaryDirLen, prefix_len), 64);
+  char* buf = (char*) malloc(cap);
+  if (!buf)
+    Croak("couldn't allocate temporary file path buffer");
+
+  if (s_TemporaryDirLen > 0)
+    memcpy(buf, s_TemporaryDir, s_TemporaryDirLen);
+  size_t pos = s_TemporaryDirLen;
+  if (need_sep)
+    buf[pos++] = '\\';
+  _snprintf(buf + pos, cap - pos, "%s.%lu.%lu", prefix, pid, seq);
+  buf[cap - 1] = '\0';
+  return buf;
+}
+
 static HANDLE AllocFd(int job_id)
 {
+  CHECK(job_id >= 0);
   HANDLE result = s_TempFiles[job_id];
 
   if (!result)
   {
-    char temp_dir[MAX_PATH + 1];
+    char* temp_path = FormatTempFilePath("tundra", (unsigned long) s_TundraPid, (unsigned long) job_id);
     DWORD access, sharemode, disp, flags;
-
-    _snprintf(temp_dir, MAX_PATH, "%stundra.%u.%d", s_TemporaryDir, (uint32_t) s_TundraPid, job_id);
-    temp_dir[MAX_PATH] = '\0';
 
     access    = GENERIC_WRITE | GENERIC_READ;
     sharemode = FILE_SHARE_WRITE;
     disp      = CREATE_ALWAYS;
     flags     = FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE;
 
-    result = CreateFileA(temp_dir, access, sharemode, NULL, disp, flags, NULL);
+    result = CreateFileA(temp_path, access, sharemode, NULL, disp, flags, NULL);
 
     if (INVALID_HANDLE_VALUE == result)
     {
       DWORD err = GetLastError();
       char err_msg[512];
       fprintf(stderr, "failed to create temporary file %s: Win32 error %lu (%s)\n",
-        temp_dir, (unsigned long) err, FormatWin32Error((uint32_t) err, err_msg, sizeof(err_msg)));
+        temp_path, (unsigned long) err, FormatWin32Error((uint32_t) err, err_msg, sizeof(err_msg)));
+      free(temp_path);
       return INVALID_HANDLE_VALUE;
     }
+
+    free(temp_path);
 
     SetHandleInformation(result, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
 
@@ -228,10 +262,42 @@ void ExecInit(int thread_count)
   s_Initialized = true;
 
   s_TempFiles = (HANDLE*) calloc(thread_count, sizeof s_TempFiles[0]);
+  if (!s_TempFiles)
+    Croak("couldn't allocate temporary handle table");
   s_TundraPid = GetCurrentProcessId();
 
-  if (0 == GetTempPathA(sizeof(s_TemporaryDir), s_TemporaryDir))
-    Croak("error: couldn't get temporary directory path");
+  // Query temporary directory path dynamically (no MAX_PATH fixed buffer).
+  DWORD temp_cap = GetTempPathA(0, NULL);
+  if (0 == temp_cap)
+    CroakWin32("couldn't get temporary directory path");
+
+  for (;;)
+  {
+    if (temp_cap == MAXDWORD)
+      Croak("error: temporary directory path length overflow");
+    char* dir_buf = (char*) malloc(CheckedAddSize(size_t(temp_cap), 1));
+    if (!dir_buf)
+      Croak("error: couldn't allocate temporary directory path buffer");
+
+    DWORD len = GetTempPathA(temp_cap + 1, dir_buf);
+    if (0 == len)
+    {
+      DWORD err = GetLastError();
+      free(dir_buf);
+      char err_msg[512];
+      Croak("couldn't get temporary directory path: Win32 error %lu (%s)",
+        (unsigned long) err, FormatWin32Error((uint32_t) err, err_msg, sizeof(err_msg)));
+    }
+    if (len <= temp_cap)
+    {
+      dir_buf[len] = '\0';
+      s_TemporaryDir = dir_buf;
+      s_TemporaryDirLen = size_t(len);
+      break;
+    }
+    free(dir_buf);
+    temp_cap = len;
+  }
 
   MutexInit(&s_FdMutex);
 
@@ -290,13 +356,6 @@ static size_t Utf8ToWideLen(const char* str, size_t byte_len)
   if (needed <= 0)
     Croak("failed measuring UTF-16 length for environment variable");
   return size_t(needed);
-}
-
-static size_t CheckedAddSize(size_t a, size_t b)
-{
-  if (b > SIZE_MAX - a)
-    Croak("environment block size overflow");
-  return a + b;
 }
 
 ExecEnv* ExecCreateEnv(int env_count, const EnvVariable* env_vars)
@@ -525,7 +584,8 @@ PrintLineToHandle(HANDLE h, const char *str)
 
 static int Win32Spawn(int job_id, const char *cmd_line, const ExecEnv *env, const char *annotation, const char* echo_cmdline)
 {
-  char buffer[8192];
+  static const char cmd_prefix[] = "cmd.exe /c \"";
+  static const size_t cmd_prefix_len = sizeof(cmd_prefix) - 1;
   HANDLE output_handle;
   STARTUPINFO sinfo;
   PROCESS_INFORMATION pinfo;
@@ -548,12 +608,23 @@ static int Win32Spawn(int job_id, const char *cmd_line, const ExecEnv *env, cons
   }
   MutexUnlock(&s_FdMutex);
 
-  _snprintf(buffer, sizeof(buffer), "cmd.exe /c \"%s\"", cmd_line);
-  buffer[sizeof(buffer)-1] = '\0';
-
   output_handle = AllocFd(job_id);
   if (INVALID_HANDLE_VALUE == output_handle)
     return 1;
+
+  const size_t cmd_len = strlen(cmd_line);
+  const size_t buf_size = CheckedAddSize(CheckedAddSize(cmd_prefix_len, cmd_len), 2); // closing '"' + NUL
+  char* buffer = (char*) malloc(buf_size);
+  if (!buffer)
+  {
+    PrintLineToHandle(output_handle, "ERROR: Couldn't allocate command line buffer.");
+    FreeFd(job_id, output_handle);
+    return 1;
+  }
+  memcpy(buffer, cmd_prefix, cmd_prefix_len);
+  memcpy(buffer + cmd_prefix_len, cmd_line, cmd_len);
+  buffer[cmd_prefix_len + cmd_len] = '"';
+  buffer[cmd_prefix_len + cmd_len + 1] = '\0';
 
   memset(&pinfo, 0, sizeof(pinfo));
   memset(&sinfo, 0, sizeof(sinfo));
@@ -566,6 +637,7 @@ static int Win32Spawn(int job_id, const char *cmd_line, const ExecEnv *env, cons
   if (!job_object)
   {
     DWORD err = GetLastError();
+    free(buffer);
     char err_msg[512];
     char error[640];
     _snprintf(error, sizeof error, "ERROR: Couldn't create job object. Win32 error = %lu (%s)",
@@ -580,7 +652,11 @@ static int Win32Spawn(int job_id, const char *cmd_line, const ExecEnv *env, cons
   DWORD creation_flags = CREATE_SUSPENDED | (env ? CREATE_UNICODE_ENVIRONMENT : 0);
   LPVOID env_block = env ? (LPVOID) env->m_WideBlock : NULL;
 
-  if (CreateProcessA(NULL, buffer, NULL, NULL, TRUE, creation_flags, env_block, NULL, &sinfo, &pinfo))
+  BOOL launched = CreateProcessA(NULL, buffer, NULL, NULL, TRUE, creation_flags, env_block, NULL, &sinfo, &pinfo);
+  const DWORD launch_err = launched ? 0 : GetLastError();
+  free(buffer);
+
+  if (launched)
   {
     AssignProcessToJobObject(job_object, pinfo.hProcess);
     ResumeThread(pinfo.hThread);
@@ -610,11 +686,10 @@ static int Win32Spawn(int job_id, const char *cmd_line, const ExecEnv *env, cons
   }
   else
   {
-    DWORD err = GetLastError();
     char err_msg[512];
     char error[640];
     _snprintf(error, sizeof error, "ERROR: Couldn't launch process. Win32 error = %lu (%s)",
-      (unsigned long) err, FormatWin32Error((uint32_t) err, err_msg, sizeof(err_msg)));
+      (unsigned long) launch_err, FormatWin32Error((uint32_t) launch_err, err_msg, sizeof(err_msg)));
     error[sizeof(error) - 1] = '\0';
     PrintLineToHandle(output_handle, error);
   }
@@ -624,6 +699,15 @@ static int Win32Spawn(int job_id, const char *cmd_line, const ExecEnv *env, cons
   FreeFd(job_id, output_handle);
 
   return (int) result_code;
+}
+
+static void ReplaceNewlinesWithSpaces(char* str, size_t len)
+{
+  for (size_t i = 0; i < len; ++i)
+  {
+    if (str[i] == '\n')
+      str[i] = ' ';
+  }
 }
 
 ExecResult ExecuteProcess(
@@ -653,12 +737,9 @@ ExecResult ExecuteProcess(
   static const char always_response_suffix_char = '!';
   static_assert(sizeof response_prefix == sizeof always_response_prefix, "Response prefix lengths differ");
   static const size_t response_prefix_len = sizeof(response_prefix) - 1;
-  char command_buf[512];
-  char option_buf[32];
-  char new_cmd[8192];
   char response_suffix = response_suffix_char;
   const char* response;
-  
+
   if (NULL == (response = strstr(cmd_line, response_prefix)))
   {
     if (NULL != (response = strstr(cmd_line, always_response_prefix)))
@@ -685,38 +766,16 @@ ExecResult ExecuteProcess(
       return result;
     }
 
+    const size_t pre_len = size_t(response - cmd_line);
+    const size_t opt_len = size_t(option_end - option);
+
     /* Limit on XP and later is 8191 chars; but play it safe */
     if (response_suffix == always_response_suffix_char || cmd_len > 8000)
     {
-      char tmp_dir[MAX_PATH];
-      char response_file[MAX_PATH];
-      int cmd_result;
-      DWORD rc;
-
-      rc = GetTempPath(sizeof(tmp_dir), tmp_dir);
-      if (0 == rc)
-      {
-        DWORD err = GetLastError();
-        char err_msg[512];
-        fprintf(stderr, "couldn't get temporary directory for response file: Win32 error %lu (%s)\n",
-          (unsigned long) err, FormatWin32Error((uint32_t) err, err_msg, sizeof(err_msg)));
-        return result;
-      }
-      if (rc >= sizeof(tmp_dir))
-      {
-        fprintf(stderr, "couldn't get temporary directory for response file: path exceeds %zu bytes\n",
-          sizeof(tmp_dir) - 1);
-        return result;
-      }
-
-      if ('\\' == tmp_dir[rc-1])
-        tmp_dir[rc-1] = '\0';
-
-      static uint32_t foo = 0;
-      uint32_t sequence = AtomicIncrement(&foo);
-
-      _snprintf(response_file, sizeof response_file, "%s\\tundra.resp.%lu.%u", tmp_dir, (unsigned long) GetCurrentProcessId(), sequence);
-      response_file[sizeof(response_file)-1] = '\0';
+      static uint32_t s_ResponseSequence = 0;
+      uint32_t sequence = AtomicIncrement(&s_ResponseSequence);
+      char* response_file = FormatTempFilePath("tundra.resp", (unsigned long) s_TundraPid, (unsigned long) sequence);
+      const size_t resp_len = strlen(response_file);
 
       {
         HANDLE hf = CreateFileA(response_file, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
@@ -726,6 +785,7 @@ ExecResult ExecuteProcess(
           char err_msg[512];
           fprintf(stderr, "couldn't create response file %s: Win32 error %lu (%s)\n",
             response_file, (unsigned long) err, FormatWin32Error((uint32_t) err, err_msg, sizeof(err_msg)));
+          free(response_file);
           return result;
         }
 
@@ -744,6 +804,7 @@ ExecResult ExecuteProcess(
               response_file, (unsigned long) err, FormatWin32Error((uint32_t) err, err_msg, sizeof(err_msg)));
             CloseHandle(hf);
             remove(response_file);
+            free(response_file);
             return result;
           }
           if (0 == written)
@@ -751,6 +812,7 @@ ExecResult ExecuteProcess(
             fprintf(stderr, "couldn't write response file %s: zero bytes written\n", response_file);
             CloseHandle(hf);
             remove(response_file);
+            free(response_file);
             return result;
           }
           total_written += written;
@@ -763,82 +825,82 @@ ExecResult ExecuteProcess(
           fprintf(stderr, "couldn't close response file %s: Win32 error %lu (%s)\n",
             response_file, (unsigned long) err, FormatWin32Error((uint32_t) err, err_msg, sizeof(err_msg)));
           remove(response_file);
+          free(response_file);
           return result;
         }
         hf = NULL;
       }
 
+      // Format "<command> <option><response_file>" dynamically with no fixed-length cap.
+      const size_t new_cmd_size = CheckedAddSize(CheckedAddSize(pre_len, opt_len), CheckedAddSize(resp_len, 2));
+      char* new_cmd = (char*) malloc(new_cmd_size);
+      if (!new_cmd)
       {
-        const int pre_suffix_len = (int)(response - cmd_line);
-        int copy_len = std::min(pre_suffix_len, (int) (sizeof(command_buf) - 1));
-        if (copy_len != pre_suffix_len)
-        {
-            char truncated_cmd[sizeof(command_buf)];
-            _snprintf(truncated_cmd, sizeof(truncated_cmd) - 1, "%s", cmd_line);
-            truncated_cmd[sizeof(truncated_cmd)-1] = '\0';
-
-            fprintf(stderr, "Couldn't copy command (%s...) before response file suffix. "
-                "Move the response file suffix closer to the command starting position.\n", truncated_cmd);
-            remove(response_file);
-            return result;
-        }
-        strncpy(command_buf, cmd_line, copy_len);
-        command_buf[copy_len] = '\0';
-        copy_len = std::min((int) (option_end - option), (int) (sizeof(option_buf) - 1));
-        strncpy(option_buf, option, copy_len);
-        option_buf[copy_len] = '\0';
+        fprintf(stderr, "couldn't allocate command line buffer for response file\n");
+        remove(response_file);
+        free(response_file);
+        return result;
       }
 
-      _snprintf(new_cmd, sizeof(new_cmd), "%s %s%s", command_buf, option_buf, response_file);
-      new_cmd[sizeof(new_cmd)-1] = '\0';
+      char* p = new_cmd;
+      memcpy(p, cmd_line, pre_len);
+      p += pre_len;
+      *p++ = ' ';
+      memcpy(p, option, opt_len);
+      p += opt_len;
+      memcpy(p, response_file, resp_len);
+      p += resp_len;
+      *p = '\0';
 
-      cmd_result = Win32Spawn(job_id, new_cmd, env, annotation, echo_cmdline ? cmd_line : NULL);
+      int cmd_result = Win32Spawn(job_id, new_cmd, env, annotation, echo_cmdline ? cmd_line : NULL);
 
+      free(new_cmd);
       remove(response_file);
+      free(response_file);
       result.m_ReturnCode = cmd_result;
       return result;
     }
     else
     {
-      size_t i, len;
-      int copy_len = std::min((int) (response - cmd_line), (int) (sizeof(command_buf) - 1));
-      strncpy(command_buf, cmd_line, copy_len);
-      command_buf[copy_len] = '\0';
-      _snprintf(new_cmd, sizeof(new_cmd), "%s%s", command_buf, option_end + 1);
-      new_cmd[sizeof(new_cmd)-1] = '\0';
+      const char* post = option_end + 1;
+      const size_t post_len = strlen(post);
+      const size_t total_len = CheckedAddSize(pre_len, post_len);
+      char* new_cmd = (char*) malloc(CheckedAddSize(total_len, 1));
+      if (!new_cmd)
+      {
+        fprintf(stderr, "couldn't allocate command line buffer\n");
+        return result;
+      }
+
+      memcpy(new_cmd, cmd_line, pre_len);
+      memcpy(new_cmd + pre_len, post, post_len + 1);
 
       /* Drop any newlines in the command line. They are needed for response
        * files only to make sure the max length doesn't exceed 128 kb */
-      for (i = 0, len = strlen(new_cmd); i < len; ++i)
-      {
-        if (new_cmd[i] == '\n')
-        {
-          new_cmd[i] = ' ';
-        }
-      }
+      ReplaceNewlinesWithSpaces(new_cmd, total_len);
 
       result.m_ReturnCode = Win32Spawn(job_id, new_cmd, env, annotation, echo_cmdline ? cmd_line : NULL);
+      free(new_cmd);
       return result;
     }
   }
   else
   {
-    size_t i, len;
+    const size_t cmd_len = strlen(cmd_line);
+    char* new_cmd = (char*) malloc(CheckedAddSize(cmd_len, 1));
+    if (!new_cmd)
+    {
+      fprintf(stderr, "couldn't allocate command line buffer\n");
+      return result;
+    }
 
     /* Drop any newlines in the command line. They are needed for response
      * files only to make sure the max length doesn't exceed 128 kb */
-    strncpy(new_cmd, cmd_line, sizeof(new_cmd));
-    new_cmd[sizeof(new_cmd)-1] = '\0';
-
-    for (i = 0, len = strlen(new_cmd); i < len; ++i)
-    {
-      if (new_cmd[i] == '\n')
-      {
-        new_cmd[i] = ' ';
-      }
-    }
+    memcpy(new_cmd, cmd_line, cmd_len + 1);
+    ReplaceNewlinesWithSpaces(new_cmd, cmd_len);
 
     result.m_ReturnCode = Win32Spawn(job_id, new_cmd, env, annotation, echo_cmdline ? cmd_line : NULL);
+    free(new_cmd);
     return result;
   }
 }
